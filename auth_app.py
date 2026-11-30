@@ -232,7 +232,17 @@ class AuthApp:
 
         self._restoring = False
         self.current_user_id = result["user_id"]
-        self.current_username = None  # имя не критично для работы
+        # Получаем имя пользователя из БД для отображения в интерфейсе.
+        conn = get_db_connection()
+        try:
+            row = conn.execute(
+                "SELECT username FROM users WHERE user_id = ?",
+                (self.current_user_id,),
+            ).fetchone()
+            self.current_username = row["username"] if row else None
+        finally:
+            conn.close()
+
         self.current_session_id = result["session_id"]
         self.access_token = result["access_token"]
         self.refresh_token = result["refresh_token"]
@@ -249,6 +259,7 @@ class AuthApp:
             row=0, column=0, padx=10, pady=10, sticky="w"
         )
         self.register_username = ttk.Entry(self.register_frame, width=28)
+        self.register_username.configure(borderwidth=0)
         self.register_username.grid(row=0, column=1, padx=10, pady=10, sticky="ew")
 
         ttk.Label(self.register_frame, text="Пароль:").grid(
@@ -301,7 +312,8 @@ class AuthApp:
             row=0, column=0, padx=10, pady=10, sticky="w"
         )
         self.login_username = ttk.Entry(self.login_frame, width=28)
-        self.login_username.grid(row=0, column=1, padx=10, pady=10)
+        self.login_username.configure(borderwidth=0)
+        self.login_username.grid(row=0, column=1, padx=10, pady=10, sticky="ew")
 
         ttk.Label(self.login_frame, text="Пароль:").grid(
             row=1, column=0, padx=10, pady=10, sticky="w"
