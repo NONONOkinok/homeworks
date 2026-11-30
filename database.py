@@ -17,6 +17,7 @@ _BASELINE = 1
 _USERS_IDENTITY = 2
 _SESSION_TABLES = 3
 _PROOF_KEY_TABLES = 4
+_SESSION_STATE_EXTENSIONS = 5
 
 
 def migrate(conn) -> None:
@@ -39,6 +40,10 @@ def migrate(conn) -> None:
     if _PROOF_KEY_TABLES not in applied:
         _migrate_proof_key_tables(conn)
         _mark(conn, _PROOF_KEY_TABLES)
+
+    if _SESSION_STATE_EXTENSIONS not in applied:
+        _migrate_session_state_extensions(conn)
+        _mark(conn, _SESSION_STATE_EXTENSIONS)
 
 
 def _ensure_migration_table(conn) -> None:
@@ -126,8 +131,10 @@ def _migrate_session_tables(conn) -> None:
             id TEXT PRIMARY KEY,
             user_id TEXT NOT NULL REFERENCES users(user_id),
             created_at INTEGER NOT NULL,
+            last_activity_at INTEGER,
             last_refreshed_at INTEGER,
             expires_at INTEGER NOT NULL,
+            absolute_expires_at INTEGER,
             state TEXT NOT NULL
                 CHECK (state IN ('pending', 'active', 'expired', 'revoked')),
             revoked_at INTEGER,
@@ -249,4 +256,82 @@ def _migrate_proof_key_tables(conn) -> None:
         CREATE INDEX IF NOT EXISTS idx_proof_requests_created
         ON proof_requests(created_at)
         """
+    )
+
+
+def _migrate_session_state_extensions(conn) -> None:
+    """
+    Добавляет поля для устойчивого хранения состояния сессии,
+    абсолютного срока жизни, времени последней активности
+    и runtime-блокировки.
+
+    Для существующих активных сессий устанавливается переходный
+    абсолютный срок: не позднее 30 дней с момента применения миграции,
+    чтобы не вызвать внезапный массовый выход пользователей.
+    """
+    columns = _column_names(conn, "sessions")
+
+    if "absolute_expires_at" not in columns:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN absolute_expires_at INTEGER"
+        )
+
+    if "last_activity_at" not in columns:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN last_activity_at INTEGER"
+        )
+
+    if "last_refreshed_at" not in columns:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN last_refreshed_at INTEGER"
+        )
+
+    if "runtime_owner" not in columns:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN runtime_owner TEXT"
+        )
+
+    if "runtime_expires_at" not in columns:
+        conn.execute(
+            "ALTER TABLE sessions ADD COLUMN runtime_expires_at INTEGER"
+        )
+
+    # Таблица устойчивого состояния приложения между запусками.
+    # Хранит только идентификаторы и метаданные — никаких секретов.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        )
+        """
+    )
+
+    from datetime import datetime, timezone
+
+    now = int(datetime.now(timezone.utc).timestamp())
+
+    # Для существующих активных сессий устанавливаем абсолютный срок
+    # не позднее 30 дней с момента миграции (переходный период).
+    conn.execute(
+        """
+        UPDATE sessions
+        SET absolute_expires_at = ?,
+            last_activity_at = COALESCE(last_activity_at, created_at)
+        WHERE state = 'active' AND absolute_expires_at IS NULL
+        """,
+        (now + 30 * 24 * 60 * 60,),
+    )
+
+    # Для всех остальных сессий, у которых нет абсолютного срока,
+    # тоже ставим переходный срок (чтобы не было NULL).
+    conn.execute(
+        """
+        UPDATE sessions
+        SET absolute_expires_at = ?,
+            last_activity_at = COALESCE(last_activity_at, created_at)
+        WHERE absolute_expires_at IS NULL
+        """,
+        (now + 30 * 24 * 60 * 60,),
     )

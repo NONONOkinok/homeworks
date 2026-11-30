@@ -23,8 +23,8 @@ from refresh_token import (
     rotate_refresh_token,
     verify_refresh_token,
 )
-from secret_store import SecretStore, SecretStoreError, delete_refresh_secret
-from security import REFRESH_TTL_SECONDS
+from secret_store import SecretStore, SecretStoreError, delete_refresh_secret, load_refresh_secret
+from security import ABSOLUTE_SESSION_TTL_SECONDS, REFRESH_TTL_SECONDS
 from token_manager import (
     ACCESS_TTL_SECONDS,
     AccessTokenError,
@@ -33,10 +33,23 @@ from token_manager import (
 )
 from proof_manager import (
     ProofError,
+    create_proof,
     create_proof_keypair,
     delete_proof_key,
+    load_private_key,
     verify_and_consume_proof,
 )
+
+# Идентификатор текущего экземпляра приложения (runtime).
+# Генерируется один раз при запуске процесса.
+RUNTIME_ID = str(uuid.uuid4())
+
+# Срок аренды сессии (seconds). Экземпляр должен продлевать аренду
+# чаще, чем этот интервал, иначе сессия может быть захвачена другим процессом.
+LEASE_TTL_SECONDS = 5 * 60  # 5 минут
+
+# За сколько секунд до истечения аренды начинать продление.
+LEASE_RENEW_LEEWAY_SECONDS = 60
 
 
 class SessionError(Exception):
@@ -67,22 +80,27 @@ def open_session(
     except ProofError:
         raise SessionError("proof_storage") from None
 
-    refresh_expires_at = opened_at + REFRESH_TTL_SECONDS
+    # Абсолютный срок жизни сессии фиксируется при создании и никогда не продлевается.
+    absolute_expires_at = opened_at + ABSOLUTE_SESSION_TTL_SECONDS
+    # Скользящий срок не может превышать абсолютный.
+    refresh_expires_at = min(opened_at + REFRESH_TTL_SECONDS, absolute_expires_at)
 
     try:
         conn.execute(
             """
             INSERT INTO sessions (
-                id, user_id, created_at, expires_at, state,
+                id, user_id, created_at, last_activity_at, expires_at, absolute_expires_at, state,
                 proof_key_id, proof_public_key
             )
-            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
             """,
             (
                 session_id,
                 user["user_id"],
                 opened_at,
+                opened_at,
                 refresh_expires_at,
+                absolute_expires_at,
                 proof_keys["key_id"],
                 proof_keys["public_key"],
             ),
@@ -157,7 +175,7 @@ def authorize(
     claims = verify_access_token(access_token, signing_key, now=checked_at)
     row = conn.execute(
         """
-        SELECT s.user_id, s.state, s.expires_at, u.status
+        SELECT s.user_id, s.state, s.expires_at, s.absolute_expires_at, u.status
         FROM sessions s
         JOIN users u ON u.user_id = s.user_id
         WHERE s.id = ?
@@ -168,6 +186,18 @@ def authorize(
         raise SessionError("revoked")
     if row["status"] != "active":
         raise SessionError("disabled")
+    # Проверка абсолютного срока жизни сессии
+    if row["absolute_expires_at"] is not None and checked_at >= row["absolute_expires_at"]:
+        conn.execute(
+            """
+            UPDATE sessions
+            SET state = 'expired'
+            WHERE id = ? AND state = 'active'
+            """,
+            (claims["sid"],),
+        )
+        conn.commit()
+        raise SessionError("expired")
     if row["state"] == "active" and row["expires_at"] <= checked_at:
         conn.execute(
             """
@@ -181,11 +211,22 @@ def authorize(
         raise SessionError("expired")
     if row["state"] != "active":
         raise SessionError("revoked")
+    # Фиксируем время последней активности только при успешной проверке.
+    conn.execute(
+        """
+        UPDATE sessions
+        SET last_activity_at = ?
+        WHERE id = ? AND state = 'active'
+        """,
+        (checked_at, claims["sid"]),
+    )
+    conn.commit()
     return {
         "user_id": claims["sub"],
         "session_id": claims["sid"],
         "access_expires_at": claims["exp"],
         "session_expires_at": row["expires_at"],
+        "absolute_expires_at": row["absolute_expires_at"],
     }
 
 def refresh_access_token(
@@ -277,14 +318,16 @@ def list_sessions(
         """
         UPDATE sessions
         SET state = 'expired'
-        WHERE user_id = ? AND state = 'active' AND expires_at <= ?
+        WHERE user_id = ? AND state = 'active'
+          AND (expires_at <= ?
+               OR (absolute_expires_at IS NOT NULL AND absolute_expires_at <= ?))
         """,
-        (user_id, checked_at),
+        (user_id, checked_at, checked_at),
     )
     conn.commit()
     rows = conn.execute(
         """
-        SELECT id, created_at, expires_at, state
+        SELECT id, created_at, last_activity_at, expires_at, absolute_expires_at, state
         FROM sessions
         WHERE user_id = ? AND state = 'active'
         ORDER BY created_at, id
@@ -295,12 +338,13 @@ def list_sessions(
         {
             "session_id": row["id"],
             "created_at": row["created_at"],
+            "last_activity_at": row["last_activity_at"],
             "expires_at": row["expires_at"],
+            "absolute_expires_at": row["absolute_expires_at"],
             "state": row["state"],
         }
         for row in rows
     ]
-
 
 def revoke_session(
     conn: sqlite3.Connection,
@@ -403,6 +447,258 @@ def refresh_session_token(
         )
     except RefreshTokenError as exc:
         raise SessionError(exc.code) from None
+
+
+def acquire_lease(
+    conn: sqlite3.Connection,
+    session_id: str,
+    now: int | None = None,
+) -> bool:
+    """Атомарно получает право использования сессии (runtime-аренду)."""
+    checked_at = _clock(now)
+    updated = conn.execute(
+        """
+        UPDATE sessions
+        SET runtime_owner = ?, runtime_expires_at = ?
+        WHERE id = ?
+          AND (runtime_owner IS NULL
+               OR runtime_expires_at IS NULL
+               OR runtime_expires_at <= ?)
+        """,
+        (RUNTIME_ID, checked_at + LEASE_TTL_SECONDS, session_id, checked_at),
+    )
+    conn.commit()
+    return updated.rowcount == 1
+
+
+def release_lease(
+    conn: sqlite3.Connection,
+    session_id: str,
+    now: int | None = None,
+) -> None:
+    """Освобождает runtime-аренду сессии при нормальном завершении."""
+    _clock(now)
+    conn.execute(
+        """
+        UPDATE sessions
+        SET runtime_owner = NULL, runtime_expires_at = NULL
+        WHERE id = ? AND runtime_owner = ?
+        """,
+        (session_id, RUNTIME_ID),
+    )
+    conn.commit()
+
+
+def extend_lease(
+    conn: sqlite3.Connection,
+    session_id: str,
+    now: int | None = None,
+) -> bool:
+    """Продлевает runtime-аренду сессии."""
+    checked_at = _clock(now)
+    updated = conn.execute(
+        """
+        UPDATE sessions
+        SET runtime_expires_at = ?
+        WHERE id = ? AND runtime_owner = ?
+        """,
+        (checked_at + LEASE_TTL_SECONDS, session_id, RUNTIME_ID),
+    )
+    conn.commit()
+    return updated.rowcount == 1
+
+
+def lease_is_ours(
+    conn: sqlite3.Connection,
+    session_id: str,
+    now: int | None = None,
+) -> bool:
+    """Проверяет, принадлежит ли аренда сессии текущему экземпляру."""
+    checked_at = _clock(now)
+    row = conn.execute(
+        "SELECT runtime_owner, runtime_expires_at FROM sessions WHERE id = ?",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    if row["runtime_owner"] != RUNTIME_ID:
+        return False
+    if row["runtime_expires_at"] is not None and row["runtime_expires_at"] <= checked_at:
+        return False
+    return True
+
+
+def save_app_state(
+    conn: sqlite3.Connection,
+    session_id: str,
+    user_id: str,
+    token_id: str | None,
+    now: int | None = None,
+) -> None:
+    """Сохраняет устойчивое состояние сессии между запусками."""
+    checked_at = _clock(now)
+    conn.execute(
+        """
+        INSERT INTO app_state (key, value, updated_at)
+        VALUES ('session_id', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (session_id, checked_at),
+    )
+    conn.execute(
+        """
+        INSERT INTO app_state (key, value, updated_at)
+        VALUES ('user_id', ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        """,
+        (user_id, checked_at),
+    )
+    if token_id is not None:
+        conn.execute(
+            """
+            INSERT INTO app_state (key, value, updated_at)
+            VALUES ('current_token_id', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (token_id, checked_at),
+        )
+    conn.commit()
+
+
+def load_app_state(conn: sqlite3.Connection) -> dict:
+    """Загружает устойчивое состояние сессии из БД."""
+    rows = conn.execute("SELECT key, value FROM app_state").fetchall()
+    return {row["key"]: row["value"] for row in rows}
+
+
+def clear_app_state(conn: sqlite3.Connection) -> None:
+    """Очищает устойчивое состояние (при выходе из сессии)."""
+    conn.execute("DELETE FROM app_state")
+    conn.commit()
+
+
+def restore_session(
+    conn: sqlite3.Connection,
+    store: SecretStore,
+    signing_key: bytes,
+    session_id: str,
+    now: int | None = None,
+) -> dict:
+    """
+    Восстанавливает существующую сессию после перезапуска.
+
+    Новая пара токенов выпускается внутри той же сессии (session_id не меняется).
+    Проверяются: состояние сессии, абсолютный срок, срок Refresh Token,
+    наличие закрытого Proof Key, доступность Keyring.
+
+    Возвращает словарь с новыми токенами и метаданными сессии.
+    """
+    checked_at = _clock(now)
+
+    session = conn.execute(
+        """
+        SELECT s.id, s.user_id, s.state, s.expires_at,
+               s.absolute_expires_at, s.last_activity_at,
+               s.proof_public_key, u.status
+        FROM sessions s
+        JOIN users u ON u.user_id = s.user_id
+        WHERE s.id = ?
+        """,
+        (session_id,),
+    ).fetchone()
+
+    if session is None:
+        raise SessionError("no_session")
+
+    if session["state"] != "active":
+        raise SessionError("revoked")
+
+    if session["status"] != "active":
+        raise SessionError("disabled")
+
+    if (
+        session["absolute_expires_at"] is not None
+        and checked_at >= session["absolute_expires_at"]
+    ):
+        conn.execute(
+            """
+            UPDATE sessions SET state = 'expired'
+            WHERE id = ? AND state = 'active'
+            """,
+            (session_id,),
+        )
+        conn.commit()
+        raise SessionError("expired")
+
+    if not acquire_lease(conn, session_id, now=checked_at):
+        raise SessionError("lease_held_by_another")
+
+    try:
+        token_row = conn.execute(
+            """
+            SELECT id, token_hash, expires_at, state
+            FROM refresh_tokens
+            WHERE session_id = ? AND state = 'current'
+            ORDER BY issued_at DESC
+            LIMIT 1
+            """,
+            (session_id,),
+        ).fetchone()
+
+        if token_row is None:
+            raise SessionError("no_token")
+
+        if token_row["expires_at"] <= checked_at:
+            raise SessionError("token_expired")
+
+        try:
+            stored_token = load_refresh_secret(store, token_row["id"])
+        except SecretStoreError:
+            raise SessionError("keyring_unavailable")
+
+        if stored_token is None:
+            raise SessionError("token_missing_from_store")
+
+        try:
+            _ = load_private_key(store, session_id)
+        except ProofError:
+            raise SessionError("proof_key_missing")
+
+        proof = create_proof(
+            load_private_key(store, session_id),
+            session_id,
+            "refresh_rotation",
+            now=checked_at,
+        )
+
+        rotated = rotate_refresh_token(
+            conn,
+            store,
+            signing_key,
+            stored_token,
+            proof,
+            now=checked_at,
+        )
+
+        save_app_state(
+            conn, session_id, session["user_id"], rotated["token_id"], now=checked_at
+        )
+
+        return {
+            "session_id": rotated["session_id"],
+            "user_id": rotated["user_id"],
+            "access_token": rotated["access_token"],
+            "refresh_token": rotated["refresh_token"],
+            "access_expires_at": rotated["access_expires_at"],
+            "refresh_expires_at": rotated["refresh_expires_at"],
+            "token_id": rotated["token_id"],
+        }
+    except SessionError:
+        release_lease(conn, session_id, now=checked_at)
+        raise
+    except (RefreshTokenError, ProofError, SecretStoreError) as exc:
+        release_lease(conn, session_id, now=checked_at)
+        raise SessionError(str(exc)) from exc
 
 
 def _user_by_name(conn: sqlite3.Connection, username: str) -> sqlite3.Row:

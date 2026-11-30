@@ -26,6 +26,7 @@ from secret_store import (
     save_refresh_secret,
 )
 from security import (
+    ABSOLUTE_SESSION_TTL_SECONDS,
     REFRESH_TTL_SECONDS,
     generate_refresh_token,
     hash_refresh_token,
@@ -59,6 +60,13 @@ def issue_refresh_token(
     raw = generate_refresh_token()
     digest = hash_refresh_token(raw)
     expires_at = issued_at + REFRESH_TTL_SECONDS
+    # Абсолютный срок жизни сессии ограничивает срок Refresh Token.
+    session_row = conn.execute(
+        "SELECT absolute_expires_at FROM sessions WHERE id = ?",
+        (session_id,),
+    ).fetchone()
+    if session_row is not None and session_row["absolute_expires_at"] is not None:
+        expires_at = min(expires_at, session_row["absolute_expires_at"])
     conn.execute(
         """
         INSERT INTO refresh_tokens (
@@ -137,12 +145,15 @@ def verify_refresh_token(
     if row["expires_at"] <= checked_at:
         raise RefreshTokenError("expired")
     session = conn.execute(
-        "SELECT state, expires_at FROM sessions WHERE id = ?",
+        "SELECT state, expires_at, absolute_expires_at FROM sessions WHERE id = ?",
         (row["session_id"],),
     ).fetchone()
     if session is None or session["state"] != "active":
         raise RefreshTokenError("no_session")
     if session["expires_at"] <= checked_at:
+        raise RefreshTokenError("expired")
+    # Абсолютный срок жизни сессии приоритетнее скользящего.
+    if session["absolute_expires_at"] is not None and checked_at >= session["absolute_expires_at"]:
         raise RefreshTokenError("expired")
 
     stored = load_refresh_secret(store, row["id"])
@@ -196,7 +207,7 @@ def rotate_refresh_token(
     session = conn.execute(
         """
         SELECT s.user_id, s.state, s.expires_at,
-               s.proof_public_key, u.status
+               s.proof_public_key, s.absolute_expires_at, u.status
         FROM sessions s
         JOIN users u ON u.user_id = s.user_id
         WHERE s.id = ?
@@ -209,6 +220,18 @@ def rotate_refresh_token(
 
     if session["status"] != "active":
         raise RefreshTokenError("disabled")
+
+    # Абсолютный срок жизни сессии не может быть обойден ротацией.
+    if session["absolute_expires_at"] is not None and rotated_at >= session["absolute_expires_at"]:
+        conn.execute(
+            """
+            UPDATE sessions SET state = 'expired'
+            WHERE id = ? AND state = 'active'
+            """,
+            (row["session_id"],),
+        )
+        conn.commit()
+        raise RefreshTokenError("expired")
 
     # Сначала обязательно проверяем Proof.
     # До этой проверки нельзя отзывать сессию из-за повторного токена.
@@ -271,7 +294,10 @@ def rotate_refresh_token(
     new_id = str(uuid.uuid4())
     new_raw = generate_refresh_token()
     new_hash = hash_refresh_token(new_raw)
+    # Скользящий срок не может превышать абсолютный срок жизни сессии.
     new_expires = rotated_at + REFRESH_TTL_SECONDS
+    if session["absolute_expires_at"] is not None:
+        new_expires = min(new_expires, session["absolute_expires_at"])
 
     conn.execute(
         """

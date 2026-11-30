@@ -29,12 +29,20 @@ from secret_store import (
     load_or_create_signing_key,
 )
 from session_manager import (
+    acquire_lease,
     authorize,
+    clear_app_state,
+    extend_lease,
+    lease_is_ours,
     list_sessions,
+    load_app_state,
     open_session,
+    release_lease,
+    restore_session,
     refresh_session_token,
     revoke_all_sessions,
     revoke_session,
+    save_app_state,
     SessionError,
 )
 from token_manager import (
@@ -47,7 +55,7 @@ from refresh_token import (
     RefreshTokenError,
     rotate_refresh_token,
 )
-from security import REFRESH_TTL_SECONDS
+from security import ABSOLUTE_SESSION_TTL_SECONDS, REFRESH_TTL_SECONDS
 from proof_manager import (
     create_proof,
     create_proof_keypair,
@@ -148,6 +156,7 @@ class AuthApp:
         self.refresh_expires_at: int | None = None
 
         self._refresh_job: str | None = None
+        self._restoring: bool = False
 
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(fill="both", expand=True, padx=10, pady=10)
@@ -173,12 +182,74 @@ class AuthApp:
                 ),
             )
 
+        # Попытка восстановить предыдущую сессию при запуске.
+        self.root.after(100, self._try_restore_session)
+
+        # Корректно освобождаем аренду при закрытии окна.
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
+
+    def _on_window_close(self) -> None:
+        """Закрытие программы: освобождает аренду, но не отзывает сессию."""
+        if self._refresh_job is not None:
+            try:
+                self.root.after_cancel(self._refresh_job)
+            except tk.TclError:
+                pass
+        if self.current_session_id is not None:
+            conn = get_db_connection()
+            try:
+                release_lease(conn, self.current_session_id)
+            finally:
+                conn.close()
+        self.root.destroy()
+
+    def _try_restore_session(self) -> None:
+        """Пытается восстановить сохранённую сессию при запуске приложения."""
+        if self.signing_key is None:
+            return
+        conn = get_db_connection()
+        try:
+            state = load_app_state(conn)
+            session_id = state.get("session_id")
+            if not session_id:
+                return
+            self._restoring = True
+            result = restore_session(
+                conn,
+                self.store,
+                self.signing_key,
+                session_id,
+            )
+        except SessionError:
+            # Восстановление невозможно — пользователь должен войти вручную.
+            self._restoring = False
+            return
+        except Exception:
+            self._restoring = False
+            return
+        finally:
+            conn.close()
+
+        self._restoring = False
+        self.current_user_id = result["user_id"]
+        self.current_username = None  # имя не критично для работы
+        self.current_session_id = result["session_id"]
+        self.access_token = result["access_token"]
+        self.refresh_token = result["refresh_token"]
+        self.access_expires_at = result["access_expires_at"]
+        self.refresh_expires_at = result["refresh_expires_at"]
+
+        self.notebook.add(self.auth_frame, text="Сессии")
+        self.notebook.select(self.auth_frame)
+        self.update_auth_display()
+        self.schedule_token_refresh()
+
     def setup_register_tab(self) -> None:
         ttk.Label(self.register_frame, text="Логин:").grid(
             row=0, column=0, padx=10, pady=10, sticky="w"
         )
         self.register_username = ttk.Entry(self.register_frame, width=28)
-        self.register_username.grid(row=0, column=1, padx=10, pady=10)
+        self.register_username.grid(row=0, column=1, padx=10, pady=10, sticky="ew")
 
         ttk.Label(self.register_frame, text="Пароль:").grid(
             row=1, column=0, padx=10, pady=10, sticky="w"
@@ -277,18 +348,25 @@ class AuthApp:
         sessions_frame = ttk.LabelFrame(self.auth_frame, text="Активные сессии")
         sessions_frame.pack(fill="both", expand=True, padx=10, pady=5)
 
-        columns = ("session_id", "created", "expires", "state")
+        columns = (
+            "session_id", "created", "last_activity", "expires",
+            "absolute_expires", "state",
+        )
         self.sessions_tree = ttk.Treeview(
             sessions_frame, columns=columns, show="headings", selectmode="browse"
         )
         self.sessions_tree.heading("session_id", text="Идентификатор сессии")
         self.sessions_tree.heading("created", text="Создана")
+        self.sessions_tree.heading("last_activity", text="Последняя активность")
         self.sessions_tree.heading("expires", text="Истекает")
+        self.sessions_tree.heading("absolute_expires", text="Абсолютно истекает")
         self.sessions_tree.heading("state", text="Состояние")
-        self.sessions_tree.column("session_id", width=200)
-        self.sessions_tree.column("created", width=140)
-        self.sessions_tree.column("expires", width=140)
-        self.sessions_tree.column("state", width=100)
+        self.sessions_tree.column("session_id", width=180)
+        self.sessions_tree.column("created", width=150)
+        self.sessions_tree.column("last_activity", width=150)
+        self.sessions_tree.column("expires", width=150)
+        self.sessions_tree.column("absolute_expires", width=150)
+        self.sessions_tree.column("state", width=90)
         self.sessions_tree.pack(fill="both", expand=True, padx=5, pady=5)
 
         session_btn_frame = ttk.Frame(sessions_frame)
@@ -296,6 +374,15 @@ class AuthApp:
 
         ttk.Button(
             session_btn_frame, text="Обновить список", command=self.load_sessions_list
+        ).pack(side="left", padx=(0, 5))
+        ttk.Button(
+            session_btn_frame,
+            text="Создать новую сессию",
+            command=self.handle_create_new_session,
+        ).pack(side="left", padx=(0, 5))
+        ttk.Button(
+            session_btn_frame, text="Переключиться на выбранную",
+            command=self.handle_switch_session,
         ).pack(side="left", padx=(0, 5))
         ttk.Button(
             session_btn_frame, text="Завершить выбранную",
@@ -336,15 +423,80 @@ class AuthApp:
 
         success, message = auth_system.register_user(username, password, confirm)
         if success:
-            messagebox.showinfo("Успех", message)
-            self.register_username.delete(0, tk.END)
-            self.register_password.delete(0, tk.END)
-            self.register_confirm.delete(0, tk.END)
-            self.strength_var.set("—")
-            self.strength_label.configure(foreground="gray")
-            self.strength_bar["value"] = 0
+            # Учётная запись создана. Пытаемся автоматически создать сессию
+            # и войти, как при обычном входе.
+            if self.signing_key is None:
+                messagebox.showwarning(
+                    "Регистрация",
+                    "Учётная запись создана, но защищённое хранилище недоступно. "
+                    "Автоматический вход невозможен. Войдите вручную.",
+                )
+                self._clear_register_form()
+                return
+
+            conn = get_db_connection()
+            try:
+                result = open_session(
+                    conn,
+                    self.store,
+                    self.signing_key,
+                    username,
+                )
+            except SessionError as exc:
+                # Регистрация успешна, но сессию создать не удалось.
+                # Не говорим пользователю, что регистрация не удалась.
+                messagebox.showwarning(
+                    "Регистрация",
+                    f"Учётная запись создана, но автоматический вход не состоялся: {exc}. "
+                    "Вы можете войти вручную.",
+                )
+                self._clear_register_form()
+                return
+            except SecretStoreError:
+                messagebox.showwarning(
+                    "Регистрация",
+                    "Учётная запись создана, но защищённое хранилище недоступно. "
+                    "Автоматический вход невозможен. Войдите вручную.",
+                )
+                self._clear_register_form()
+                return
+            finally:
+                conn.close()
+
+            self.current_user_id = result["user_id"]
+            self.current_username = username
+            self.current_session_id = result["session_id"]
+            self.access_token = result["access_token"]
+            self.refresh_token = result["refresh_token"]
+            self.access_expires_at = result["access_expires_at"]
+            self.refresh_expires_at = result["refresh_expires_at"]
+
+            self.notebook.add(self.auth_frame, text="Сессии")
+            self.notebook.select(self.auth_frame)
+            self.update_auth_display()
+            self.schedule_token_refresh()
+
+            save_app_state(
+                get_db_connection(),
+                self.current_session_id,
+                self.current_user_id,
+                result.get("token_id"),
+            )
+
+            messagebox.showinfo(
+                "Успех",
+                f"Добро пожаловать, {username}! Учётная запись создана и сессия открыта.",
+            )
         else:
             messagebox.showerror("Ошибка", message)
+
+    def _clear_register_form(self) -> None:
+        self.register_username.delete(0, tk.END)
+        self.register_password.delete(0, tk.END)
+        self.register_confirm.delete(0, tk.END)
+        self.strength_var.set("—")
+        self.strength_label.configure(foreground="gray")
+        self.strength_bar["value"] = 0
 
     def handle_login(self) -> None:
         if self.signing_key is None:
@@ -397,6 +549,13 @@ class AuthApp:
         self.notebook.add(self.auth_frame, text="Сессии")
         self.notebook.select(self.auth_frame)
         self.update_auth_display()
+
+        save_app_state(
+            get_db_connection(),
+            self.current_session_id,
+            self.current_user_id,
+            result.get("token_id"),
+        )
 
         self.schedule_token_refresh()
 
@@ -555,6 +714,162 @@ class AuthApp:
         self.load_sessions_list()
         messagebox.showinfo("Успех", "Токены обновлены.")
 
+    def handle_create_new_session(self) -> None:
+        """Создаёт дополнительную сессию для текущего пользователя с подтверждением пароля."""
+        if self.current_user_id is None:
+            messagebox.showwarning(
+                "Предупреждение", "Нет активного пользователя."
+            )
+            return
+
+        # Просим пользователя подтвердить пароль.
+        password = self._ask_password("Подтверждение личности",
+                                      "Введите пароль для создания новой сессии:")
+        if password is None:
+            return
+
+        # Проверяем пароль через обычный механизм входа.
+        success, _ = auth_system.login_user(self.current_username or "", password)
+        if not success:
+            messagebox.showerror("Ошибка", "Неверный пароль. Сессия не создана.")
+            return
+
+        conn = get_db_connection()
+        try:
+            result = open_session(
+                conn,
+                self.store,
+                self.signing_key,
+                self.current_username or "",
+            )
+        except SessionError as exc:
+            messagebox.showerror(
+                "Ошибка сессии", f"Не удалось создать сессию: {exc}"
+            )
+            return
+        except SecretStoreError:
+            messagebox.showerror(
+                "Ошибка хранилища",
+                "Защищённое хранилище недоступно. Сессию создать нельзя.",
+            )
+            return
+        finally:
+            conn.close()
+
+        # Новая сессия создана, но текущая остаётся активной.
+        # Сохраняем состояние для новой сессии (чтобы можно было восстановить).
+        save_app_state(
+            get_db_connection(),
+            result["session_id"],
+            result["user_id"],
+            result.get("token_id"),
+        )
+
+        self.load_sessions_list()
+        messagebox.showinfo(
+            "Успех",
+            f"Новая сессия создана: {result['session_id'][:8]}...",
+        )
+
+    def handle_switch_session(self) -> None:
+        """Переключается на выбранную сессию из списка."""
+        selection = self.sessions_tree.selection()
+        if not selection:
+            messagebox.showwarning(
+                "Предупреждение", "Выберите сессию в списке."
+            )
+            return
+
+        item = self.sessions_tree.item(selection[0])
+        session_id = item["values"][0]
+
+        if session_id == self.current_session_id:
+            return
+
+        if self.current_session_id is not None:
+            conn = get_db_connection()
+            try:
+                release_lease(conn, self.current_session_id)
+            finally:
+                conn.close()
+
+        # Загружаем данные сессии из БД и восстанавливаем её контекст.
+        conn = get_db_connection()
+        try:
+            state = load_app_state(conn)
+            # Если сессия не является сохранённой, нужно получить её токены
+            # из Keyring. Но поскольку мы не храним токены в SQLite,
+            # переключение между сессиями требует повторной ротации.
+            # Проще всего — использовать restore_session, которая сделает
+            # ротацию внутри выбранной сессии.
+            result = restore_session(
+                conn,
+                self.store,
+                self.signing_key,
+                session_id,
+            )
+        except SessionError as exc:
+            messagebox.showerror(
+                "Ошибка", f"Не удалось переключиться на сессию: {exc}"
+            )
+            return
+        finally:
+            conn.close()
+
+        self.current_user_id = result["user_id"]
+        self.current_session_id = result["session_id"]
+        self.access_token = result["access_token"]
+        self.refresh_token = result["refresh_token"]
+        self.access_expires_at = result["access_expires_at"]
+        self.refresh_expires_at = result["refresh_expires_at"]
+
+        save_app_state(
+            get_db_connection(),
+            self.current_session_id,
+            self.current_user_id,
+            result.get("token_id"),
+        )
+
+        self.notebook.select(self.auth_frame)
+        self.update_auth_display()
+        self.schedule_token_refresh()
+
+    def _ask_password(self, title: str, prompt: str) -> str | None:
+        """Показывает диалог ввода пароля. Возвращает введённое значение или None."""
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.transient(self.root)
+        dialog.grab_set()
+        dialog.geometry("350x150")
+        dialog.resizable(False, False)
+
+        ttk.Label(dialog, text=prompt).pack(padx=20, pady=(20, 10))
+
+        entry = PasswordEntry(dialog, width=30)
+        entry.pack(padx=20, pady=(0, 10))
+        entry.focus_set()
+
+        result: list[str | None] = [None]
+
+        def on_ok() -> None:
+            result[0] = entry.get()
+            dialog.destroy()
+
+        def on_cancel() -> None:
+            result[0] = None
+            dialog.destroy()
+
+        btn_frame = ttk.Frame(dialog)
+        btn_frame.pack(pady=(0, 20))
+        ttk.Button(btn_frame, text="OK", command=on_ok).pack(side="left", padx=5)
+        ttk.Button(btn_frame, text="Отмена", command=on_cancel).pack(side="left")
+
+        entry.bind("<Return>", lambda _e: on_ok())
+        entry.bind("<Escape>", lambda _e: on_cancel())
+
+        self.root.wait_window(dialog)
+        return result[0]
+
     def update_auth_display(self) -> None:
         if self.current_user_id is None:
             self.status_var.set("Не авторизован")
@@ -609,19 +924,41 @@ class AuthApp:
             created_str = _time.strftime(
                 "%H:%M:%S %d.%m.%Y", _time.localtime(session["created_at"])
             )
+            last_activity_str = "—"
+            if session.get("last_activity_at"):
+                last_activity_str = _time.strftime(
+                    "%H:%M:%S %d.%m.%Y",
+                    _time.localtime(session["last_activity_at"]),
+                )
             expires_str = _time.strftime(
                 "%H:%M:%S %d.%m.%Y", _time.localtime(session["expires_at"])
             )
+            absolute_str = "—"
+            if session.get("absolute_expires_at"):
+                absolute_str = _time.strftime(
+                    "%H:%M:%S %d.%m.%Y",
+                    _time.localtime(session["absolute_expires_at"]),
+                )
+
+            tags = ()
+            if session["session_id"] == self.current_session_id:
+                tags = ("current_session",)
 
             self.sessions_tree.insert(
                 "", "end",
                 values=(
                     session["session_id"],
                     created_str,
+                    last_activity_str,
                     expires_str,
+                    absolute_str,
                     state,
                 ),
+                tags=tags,
             )
+        self.sessions_tree.tag_configure(
+            "current_session", background="#e6f3ff"
+        )
 
     def schedule_token_refresh(self) -> None:
         if self._refresh_job is not None:
@@ -647,6 +984,20 @@ class AuthApp:
 
         import time as _time
         now = int(_time.time())
+
+        # Продлеваем runtime-аренду, если сессия наша.
+        if self.current_session_id is not None:
+            conn = get_db_connection()
+            try:
+                if not extend_lease(conn, self.current_session_id, now=now):
+                    # Потеряли аренду — другая proceso использует сессию.
+                    self.status_message_var.set(
+                        "Сессия используется другим экземпляром приложения. "
+                        "Ротация остановлена."
+                    )
+                    return
+            finally:
+                conn.close()
 
         if self.access_expires_at - now > _AUTO_REFRESH_LEEWAY_SECONDS:
             self._refresh_job = self.root.after(
@@ -706,6 +1057,21 @@ class AuthApp:
             except tk.TclError:
                 pass
             self._refresh_job = None
+
+        # Освобождаем runtime-аренду текущей сессии.
+        if self.current_session_id is not None:
+            conn = get_db_connection()
+            try:
+                release_lease(conn, self.current_session_id)
+            finally:
+                conn.close()
+
+        # Очищаем устойчивое состояние приложения.
+        conn = get_db_connection()
+        try:
+            clear_app_state(conn)
+        finally:
+            conn.close()
 
         self.current_user_id = None
         self.current_username = None

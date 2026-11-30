@@ -17,6 +17,10 @@ import secrets
 REFRESH_TOKEN_BYTES = 32
 REFRESH_TTL_SECONDS = 7 * 24 * 60 * 60
 
+# Абсолютный срок жизни сессии (по умолчанию 30 дней).
+# Не продлевается при ротации токенов.
+ABSOLUTE_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
+
 
 def generate_refresh_token() -> str:
     """Возвращает новую непрозрачную строку. Это не JWT."""
