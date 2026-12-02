@@ -259,7 +259,6 @@ class AuthApp:
             row=0, column=0, padx=10, pady=10, sticky="w"
         )
         self.register_username = ttk.Entry(self.register_frame, width=28)
-        self.register_username.configure(borderwidth=0)
         self.register_username.grid(row=0, column=1, padx=10, pady=10, sticky="ew")
 
         ttk.Label(self.register_frame, text="Пароль:").grid(
@@ -312,7 +311,6 @@ class AuthApp:
             row=0, column=0, padx=10, pady=10, sticky="w"
         )
         self.login_username = ttk.Entry(self.login_frame, width=28)
-        self.login_username.configure(borderwidth=0)
         self.login_username.grid(row=0, column=1, padx=10, pady=10, sticky="ew")
 
         ttk.Label(self.login_frame, text="Пароль:").grid(
