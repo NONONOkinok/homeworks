@@ -1,0 +1,19 @@
+services:
+  auth-app:
+    build: .
+    container_name: info-sec-auth-app
+    environment:
+      - DISPLAY=:99
+      - KRING_BACKEND=file
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./users.db:/app/users.db
+    stdin_open: true
+    tty: true
+
+  auth-tests:
+    build: .
+    container_name: info-sec-auth-tests
+    command: pytest tests/
+    volumes:
+      - ./tests:/app/tests
