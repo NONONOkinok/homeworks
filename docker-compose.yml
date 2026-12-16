@@ -1,19 +1,14 @@
 services:
-  auth-app:
+  auth-api:
     build: .
-    container_name: info-sec-auth-app
+    container_name: info-sec-auth-api
     environment:
-      - DISPLAY=:99
       - KRING_BACKEND=file
       - PYTHONUNBUFFERED=1
+      - AUTH_DB_PATH=/app/users.db
+    ports:
+      - "127.0.0.1:8000:8000"
     volumes:
-      - ./users.db:/app/users.db
+      - ./users.db:/app/backend/users.db
     stdin_open: true
     tty: true
-
-  auth-tests:
-    build: .
-    container_name: info-sec-auth-tests
-    command: pytest tests/
-    volumes:
-      - ./tests:/app/tests

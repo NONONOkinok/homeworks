@@ -9,61 +9,67 @@ Tkinter интерфейс системы аутентификации с упр
   завершения выбранной или всех сессий.
 
 Технически модуль отделяет представление (Tkinter) от бизнес-логики.
-Все операции с токенами и сессиями Delegates в auth_system, session_manager,
-token_manager, refresh_token и secret_store. Значения токенов и секретов
-никогда не отображаются на экране.
+Все операции с токенами и сессиями Delegates на бэкенд-API через HTTP.
+Значения токенов и секретов никогда не отображаются на экране.
 """
 
 from __future__ import annotations
 
+import json
+import os
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
+from urllib import request as url_request
+from urllib.error import URLError, HTTPError
 
 import auth_system
-from auth_system import get_db_connection, init_db
-from secret_store import (
-    KeyringSecretStore,
-    MemorySecretStore,
-    SecretStoreError,
-    delete_refresh_secret,
-    load_or_create_signing_key,
-)
-from session_manager import (
-    acquire_lease,
-    authorize,
-    clear_app_state,
-    extend_lease,
-    lease_is_ours,
-    list_sessions,
-    load_app_state,
-    open_session,
-    release_lease,
-    restore_session,
-    refresh_session_token,
-    revoke_all_sessions,
-    revoke_session,
-    save_app_state,
-    SessionError,
-)
-from token_manager import (
-    AccessTokenError,
-    ACCESS_TTL_SECONDS,
-    issue_access_token,
-    verify_access_token,
-)
-from refresh_token import (
-    RefreshTokenError,
-    rotate_refresh_token,
-)
-from security import ABSOLUTE_SESSION_TTL_SECONDS, REFRESH_TTL_SECONDS
-from proof_manager import (
-    create_proof,
-    create_proof_keypair,
-    delete_proof_key,
-    load_private_key,
-    ProofError,
-)
+from auth_system import validate_password_policy, rate_password
 
+# Базовый URL бэкенд-API (запускается в Docker-контейнере).
+BASE_URL = "http://localhost:8000/api"
+
+
+def _api_post(path: str, payload: dict | None = None, timeout: int = 10) -> dict:
+    """Выполняет POST-запрос к бэкенд-API и возвращает JSON-ответ."""
+    url = f"{BASE_URL}{path}"
+    data = None
+    headers = {"Content-Type": "application/json"}
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+    req = url_request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with url_request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8") if exc.fp else str(exc)
+        try:
+            parsed = json.loads(detail)
+            raise RuntimeError(parsed.get("detail", str(exc)))
+        except (json.JSONDecodeError, ValueError):
+            raise RuntimeError(detail or str(exc))
+    except URLError as exc:
+        raise RuntimeError(f"Бэкенд-API недоступен: {exc}")
+
+
+def _api_get(path: str, timeout: int = 10) -> dict:
+    """Выполняет GET-запрос к бэкенд-API и возвращает JSON-ответ."""
+    url = f"{BASE_URL}{path}"
+    req = url_request.Request(url, headers={"Content-Type": "application/json"})
+    try:
+        with url_request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8") if exc.fp else str(exc)
+        try:
+            parsed = json.loads(detail)
+            raise RuntimeError(parsed.get("detail", str(exc)))
+        except (json.JSONDecodeError, ValueError):
+            raise RuntimeError(detail or str(exc))
+    except URLError as exc:
+        raise RuntimeError(f"Бэкенд-API недоступен: {exc}")
 # Интервал автоматической проверки истечения Access Token (мс).
 _AUTO_REFRESH_INTERVAL_MS = 10_000
 # За сколько секунд до истечения Access Token начинать автоматическое обновление.
@@ -131,21 +137,15 @@ class AuthApp:
     """Главное окно приложения с управлением сессиями."""
 
     def __init__(self, root: tk.Tk):
+        """Главное окно приложения с управлением сессиями.
+
+        Взаимодействие с бэкендом через HTTP-API. Локально хранит только
+        токены текущей сессии в оперативной памяти.
+        """
         self.root = root
         self.root.title("Система аутентификации")
         self.root.geometry("750x650")
         self.root.resizable(True, True)
-
-        init_db()
-        self.store: KeyringSecretStore | MemorySecretStore = KeyringSecretStore()
-        self.signing_key: bytes | None = None
-        self._store_error = None
-
-        try:
-            self.signing_key = load_or_create_signing_key(self.store)
-        except SecretStoreError as exc:
-            self.signing_key = None
-            self._store_error = exc
 
         self.current_user_id: str | None = None
         self.current_username: str | None = None
@@ -172,77 +172,42 @@ class AuthApp:
         self.auth_frame = ttk.Frame(self.notebook)
         self.setup_auth_tab()
 
-        if self._store_error is not None:
-            self.root.after(
-                100,
-                lambda: messagebox.showerror(
-                    "Хранилище секретов",
-                    "Защищённое хранилище недоступно. Новые сессии создать нельзя. "
-                    "Регистрация и проверка пароля по-прежнему доступны.",
-                ),
-            )
-
         # Попытка восстановить предыдущую сессию при запуске.
         self.root.after(100, self._try_restore_session)
 
-        # Корректно освобождаем аренду при закрытии окна.
+        # Корректно завершаем работу при закрытии окна.
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
 
     def _on_window_close(self) -> None:
-        """Закрытие программы: освобождает аренду, но не отзывает сессию."""
+        """Закрытие программы: завершает работу, не отзывая сессию на бэкенде."""
         if self._refresh_job is not None:
             try:
                 self.root.after_cancel(self._refresh_job)
             except tk.TclError:
                 pass
-        if self.current_session_id is not None:
-            conn = get_db_connection()
-            try:
-                release_lease(conn, self.current_session_id)
-            finally:
-                conn.close()
         self.root.destroy()
 
     def _try_restore_session(self) -> None:
-        """Пытается восстановить сохранённую сессию при запуске приложения."""
-        if self.signing_key is None:
+        """Пытается восстановить сохранённую сессию при запуске приложения.
+
+        Читает идентификатор последней сессии из локального файла
+        и запрашивает у бэкенда ротацию токенов внутри той же сессии.
+        """
+        session_id = self._load_saved_session_id()
+        if not session_id:
             return
-        conn = get_db_connection()
+
+        self._restoring = True
         try:
-            state = load_app_state(conn)
-            session_id = state.get("session_id")
-            if not session_id:
-                return
-            self._restoring = True
-            result = restore_session(
-                conn,
-                self.store,
-                self.signing_key,
-                session_id,
-            )
-        except SessionError:
+            result = _api_post("/sessions/restore", {"session_id": session_id})
+        except (APIError, RuntimeError):
             # Восстановление невозможно — пользователь должен войти вручную.
             self._restoring = False
             return
-        except Exception:
-            self._restoring = False
-            return
-        finally:
-            conn.close()
 
         self._restoring = False
         self.current_user_id = result["user_id"]
-        # Получаем имя пользователя из БД для отображения в интерфейсе.
-        conn = get_db_connection()
-        try:
-            row = conn.execute(
-                "SELECT username FROM users WHERE user_id = ?",
-                (self.current_user_id,),
-            ).fetchone()
-            self.current_username = row["username"] if row else None
-        finally:
-            conn.close()
-
+        self.current_username = result.get("username")
         self.current_session_id = result["session_id"]
         self.access_token = result["access_token"]
         self.refresh_token = result["refresh_token"]
@@ -253,6 +218,33 @@ class AuthApp:
         self.notebook.select(self.auth_frame)
         self.update_auth_display()
         self.schedule_token_refresh()
+
+    def _load_saved_session_id(self) -> str | None:
+        """Читает идентификатор последней сессии из локального файла."""
+        state_file = os.path.join(os.path.dirname(__file__), "session_state.json")
+        try:
+            with open(state_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data.get("session_id")
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            return None
+
+    def _save_session_id(self, session_id: str) -> None:
+        """Сохраняет идентификатор сессии в локальный файл для последующего восстановления."""
+        state_file = os.path.join(os.path.dirname(__file__), "session_state.json")
+        try:
+            with open(state_file, "w", encoding="utf-8") as f:
+                json.dump({"session_id": session_id}, f)
+        except OSError:
+            pass
+
+    def _clear_saved_session_id(self) -> None:
+        """Удаляет локальный файл с идентификатором сессии."""
+        state_file = os.path.join(os.path.dirname(__file__), "session_state.json")
+        try:
+            os.remove(state_file)
+        except FileNotFoundError:
+            pass
 
     def setup_register_tab(self) -> None:
         ttk.Label(self.register_frame, text="Логин:").grid(
@@ -431,74 +423,41 @@ class AuthApp:
             messagebox.showerror("Ошибка", "Заполните все поля!")
             return
 
-        success, message = auth_system.register_user(username, password, confirm)
-        if success:
-            # Учётная запись создана. Пытаемся автоматически создать сессию
-            # и войти, как при обычном входе.
-            if self.signing_key is None:
-                messagebox.showwarning(
-                    "Регистрация",
-                    "Учётная запись создана, но защищённое хранилище недоступно. "
-                    "Автоматический вход невозможен. Войдите вручную.",
-                )
-                self._clear_register_form()
-                return
+        # Проверяем пароль локально перед отправкой на бэкенд.
+        ok, err = validate_password_policy(password)
+        if not ok:
+            messagebox.showerror("Ошибка", err)
+            return
 
-            conn = get_db_connection()
-            try:
-                result = open_session(
-                    conn,
-                    self.store,
-                    self.signing_key,
-                    username,
-                )
-            except SessionError as exc:
-                # Регистрация успешна, но сессию создать не удалось.
-                # Не говорим пользователю, что регистрация не удалась.
-                messagebox.showwarning(
-                    "Регистрация",
-                    f"Учётная запись создана, но автоматический вход не состоялся: {exc}. "
-                    "Вы можете войти вручную.",
-                )
-                self._clear_register_form()
-                return
-            except SecretStoreError:
-                messagebox.showwarning(
-                    "Регистрация",
-                    "Учётная запись создана, но защищённое хранилище недоступно. "
-                    "Автоматический вход невозможен. Войдите вручную.",
-                )
-                self._clear_register_form()
-                return
-            finally:
-                conn.close()
+        try:
+            result = _api_post("/auth/register", {
+                "username": username,
+                "password": password,
+                "confirm": confirm,
+            })
+        except (APIError, RuntimeError) as exc:
+            messagebox.showerror("Ошибка", f"Регистрация не удалась: {exc}")
+            return
 
-            self.current_user_id = result["user_id"]
-            self.current_username = username
-            self.current_session_id = result["session_id"]
-            self.access_token = result["access_token"]
-            self.refresh_token = result["refresh_token"]
-            self.access_expires_at = result["access_expires_at"]
-            self.refresh_expires_at = result["refresh_expires_at"]
+        self.current_user_id = result["user_id"]
+        self.current_username = username
+        self.current_session_id = result["session_id"]
+        self.access_token = result["access_token"]
+        self.refresh_token = result["refresh_token"]
+        self.access_expires_at = result["access_expires_at"]
+        self.refresh_expires_at = result["refresh_expires_at"]
 
-            self.notebook.add(self.auth_frame, text="Сессии")
-            self.notebook.select(self.auth_frame)
-            self.update_auth_display()
-            self.schedule_token_refresh()
+        self._save_session_id(self.current_session_id)
 
-            save_app_state(
-                get_db_connection(),
-                self.current_session_id,
-                self.current_user_id,
-                result.get("token_id"),
-            )
+        self.notebook.add(self.auth_frame, text="Сессии")
+        self.notebook.select(self.auth_frame)
+        self.update_auth_display()
+        self.schedule_token_refresh()
 
-            messagebox.showinfo(
-                "Успех",
-                f"Добро пожаловать, {username}! Учётная запись создана и сессия открыта.",
-            )
-        else:
-            messagebox.showerror("Ошибка", message)
+        messagebox.showinfo(
+            "Успех",
+            f"Добро пожаловать, {username}! Учётная запись создана и сессия открыта.",
+        )
 
     def _clear_register_form(self) -> None:
         self.register_username.delete(0, tk.END)
@@ -509,13 +468,6 @@ class AuthApp:
         self.strength_bar["value"] = 0
 
     def handle_login(self) -> None:
-        if self.signing_key is None:
-            messagebox.showerror(
-                "Ошибка",
-                "Защищённое хранилище недоступно. Невозможно создать сессию.",
-            )
-            return
-
         username = self.login_username.get()
         password = self.login_password.get()
 
@@ -523,30 +475,14 @@ class AuthApp:
             messagebox.showerror("Ошибка", "Заполните все поля!")
             return
 
-        success, message = auth_system.login_user(username, password)
-        if not success:
-            messagebox.showerror("Ошибка", message)
-            return
-
-        conn = get_db_connection()
         try:
-            result = open_session(
-                conn,
-                self.store,
-                self.signing_key,
-                username,
-            )
-        except SessionError as exc:
-            messagebox.showerror("Ошибка сессии", f"Не удалось создать сессию: {exc}")
+            result = _api_post("/auth/login", {
+                "username": username,
+                "password": password,
+            })
+        except (APIError, RuntimeError) as exc:
+            messagebox.showerror("Ошибка", f"Вход не удался: {exc}")
             return
-        except SecretStoreError:
-            messagebox.showerror(
-                "Ошибка хранилища",
-                "Защищённое хранилище недоступно. Сессию создать нельзя.",
-            )
-            return
-        finally:
-            conn.close()
 
         self.current_user_id = result["user_id"]
         self.current_username = username
@@ -556,17 +492,11 @@ class AuthApp:
         self.access_expires_at = result["access_expires_at"]
         self.refresh_expires_at = result["refresh_expires_at"]
 
+        self._save_session_id(self.current_session_id)
+
         self.notebook.add(self.auth_frame, text="Сессии")
         self.notebook.select(self.auth_frame)
         self.update_auth_display()
-
-        save_app_state(
-            get_db_connection(),
-            self.current_session_id,
-            self.current_user_id,
-            result.get("token_id"),
-        )
-
         self.schedule_token_refresh()
 
         messagebox.showinfo(
@@ -584,25 +514,11 @@ class AuthApp:
         ):
             return
 
-        conn = get_db_connection()
         try:
-            revoke_session(
-                conn,
-                self.store,
-                self.current_session_id,
-                "user_logout",
-            )
-        except SessionError as exc:
+            _api_post(f"/sessions/{self.current_session_id}/revoke", {"reason": "user_logout"})
+        except (APIError, RuntimeError) as exc:
             messagebox.showerror("Ошибка", f"Не удалось завершить сессию: {exc}")
             return
-        except SecretStoreError:
-            messagebox.showerror(
-                "Ошибка хранилища",
-                "Защищённое хранилище недоступно. Сессия может остаться активной.",
-            )
-            return
-        finally:
-            conn.close()
 
         self._clear_session_state()
 
@@ -617,24 +533,11 @@ class AuthApp:
         ):
             return
 
-        conn = get_db_connection()
         try:
-            revoke_all_sessions(
-                conn,
-                self.store,
-                self.current_user_id,
-            )
-        except SessionError as exc:
+            _api_post("/sessions/revoke-all", {"username": self.current_username})
+        except (APIError, RuntimeError) as exc:
             messagebox.showerror("Ошибка", f"Не удалось завершить сессии: {exc}")
             return
-        except SecretStoreError:
-            messagebox.showerror(
-                "Ошибка хранилища",
-                "Защищённое хранилище недоступно. Сессии могут остаться активными.",
-            )
-            return
-        finally:
-            conn.close()
 
         self._clear_session_state()
 
@@ -654,25 +557,11 @@ class AuthApp:
             ):
                 return
 
-        conn = get_db_connection()
         try:
-            revoke_session(
-                conn,
-                self.store,
-                session_id,
-                "user_revoke",
-            )
-        except SessionError as exc:
+            _api_post(f"/sessions/{session_id}/revoke", {"reason": "user_revoke"})
+        except (APIError, RuntimeError) as exc:
             messagebox.showerror("Ошибка", f"Не удалось завершить сессию: {exc}")
             return
-        except SecretStoreError:
-            messagebox.showerror(
-                "Ошибка хранилища",
-                "Защищённое хранилище недоступно.",
-            )
-            return
-        finally:
-            conn.close()
 
         self.load_sessions_list()
         if session_id == self.current_session_id:
@@ -683,36 +572,14 @@ class AuthApp:
             messagebox.showwarning("Предупреждение", "Нет активной сессии для обновления.")
             return
 
-        conn = get_db_connection()
         try:
-            private_key = load_private_key(self.store, self.current_session_id)
-            proof = create_proof(
-                private_key,
-                self.current_session_id,
-                "refresh_rotation",
-            )
-
-            result = rotate_refresh_token(
-                conn,
-                self.store,
-                self.signing_key,
-                self.refresh_token,
-                proof,
-            )
-        except RefreshTokenError as exc:
-            messagebox.showerror(
-                "Ошибка обновления",
-                f"Токен не может быть обновлён: {exc}",
-            )
+            result = _api_post(f"/sessions/{self.current_session_id}/refresh", {
+                "username": self.current_username,
+                "refresh_token": self.refresh_token,
+            })
+        except (APIError, RuntimeError) as exc:
+            messagebox.showerror("Ошибка обновления", f"Токен не может быть обновлён: {exc}")
             return
-        except (ProofError, SecretStoreError) as exc:
-            messagebox.showerror(
-                "Ошибка",
-                f"Не удалось выполнить обновление токенов: {exc}",
-            )
-            return
-        finally:
-            conn.close()
 
         self.access_token = result["access_token"]
         self.refresh_token = result["refresh_token"]
@@ -720,6 +587,7 @@ class AuthApp:
         self.refresh_expires_at = result["refresh_expires_at"]
         self.current_session_id = result["session_id"]
 
+        self._save_session_id(self.current_session_id)
         self.update_auth_display()
         self.load_sessions_list()
         messagebox.showinfo("Успех", "Токены обновлены.")
@@ -738,42 +606,19 @@ class AuthApp:
         if password is None:
             return
 
-        # Проверяем пароль через обычный механизм входа.
-        success, _ = auth_system.login_user(self.current_username or "", password)
-        if not success:
-            messagebox.showerror("Ошибка", "Неверный пароль. Сессия не создана.")
-            return
-
-        conn = get_db_connection()
+        # Проверяем пароль через бэкенд-API (вход + создание сессии одним вызовом).
         try:
-            result = open_session(
-                conn,
-                self.store,
-                self.signing_key,
-                self.current_username or "",
-            )
-        except SessionError as exc:
-            messagebox.showerror(
-                "Ошибка сессии", f"Не удалось создать сессию: {exc}"
-            )
+            result = _api_post("/sessions", {
+                "username": self.current_username or "",
+                "password": password,
+            })
+        except (APIError, RuntimeError) as exc:
+            messagebox.showerror("Ошибка", f"Не удалось создать сессию: {exc}")
             return
-        except SecretStoreError:
-            messagebox.showerror(
-                "Ошибка хранилища",
-                "Защищённое хранилище недоступно. Сессию создать нельзя.",
-            )
-            return
-        finally:
-            conn.close()
 
         # Новая сессия создана, но текущая остаётся активной.
-        # Сохраняем состояние для новой сессии (чтобы можно было восстановить).
-        save_app_state(
-            get_db_connection(),
-            result["session_id"],
-            result["user_id"],
-            result.get("token_id"),
-        )
+        # Сохраняем session_id для возможного восстановления после перезапуска.
+        self._save_session_id(result["session_id"])
 
         self.load_sessions_list()
         messagebox.showinfo(
@@ -796,35 +641,13 @@ class AuthApp:
         if session_id == self.current_session_id:
             return
 
-        if self.current_session_id is not None:
-            conn = get_db_connection()
-            try:
-                release_lease(conn, self.current_session_id)
-            finally:
-                conn.close()
-
-        # Загружаем данные сессии из БД и восстанавливаем её контекст.
-        conn = get_db_connection()
         try:
-            state = load_app_state(conn)
-            # Если сессия не является сохранённой, нужно получить её токены
-            # из Keyring. Но поскольку мы не храним токены в SQLite,
-            # переключение между сессиями требует повторной ротации.
-            # Проще всего — использовать restore_session, которая сделает
-            # ротацию внутри выбранной сессии.
-            result = restore_session(
-                conn,
-                self.store,
-                self.signing_key,
-                session_id,
-            )
-        except SessionError as exc:
+            result = _api_post("/sessions/restore", {"session_id": session_id})
+        except (APIError, RuntimeError) as exc:
             messagebox.showerror(
                 "Ошибка", f"Не удалось переключиться на сессию: {exc}"
             )
             return
-        finally:
-            conn.close()
 
         self.current_user_id = result["user_id"]
         self.current_session_id = result["session_id"]
@@ -833,12 +656,7 @@ class AuthApp:
         self.access_expires_at = result["access_expires_at"]
         self.refresh_expires_at = result["refresh_expires_at"]
 
-        save_app_state(
-            get_db_connection(),
-            self.current_session_id,
-            self.current_user_id,
-            result.get("token_id"),
-        )
+        self._save_session_id(self.current_session_id)
 
         self.notebook.select(self.auth_frame)
         self.update_auth_display()
@@ -906,8 +724,7 @@ class AuthApp:
         self.load_sessions_list()
 
     def _format_time(self, timestamp: int) -> str:
-        import time as _time
-        return _time.strftime("%H:%M:%S %d.%m.%Y", _time.localtime(timestamp))
+        return time.strftime("%H:%M:%S %d.%m.%Y", time.localtime(timestamp))
 
     def load_sessions_list(self) -> None:
         for item in self.sessions_tree.get_children():
@@ -916,38 +733,35 @@ class AuthApp:
         if self.current_user_id is None:
             return
 
-        conn = get_db_connection()
         try:
-            sessions = list_sessions(conn, self.current_user_id)
-        except Exception:
+            result = _api_get(f"/sessions?username={self.current_user_id}")
+            sessions = result.get("sessions", [])
+        except (APIError, RuntimeError):
             sessions = []
-        finally:
-            conn.close()
 
-        import time as _time
-        now = int(_time.time())
+        now = int(time.time())
         for session in sessions:
             state = session["state"]
             if state == "active" and session["expires_at"] <= now:
                 state = "expired"
 
-            created_str = _time.strftime(
-                "%H:%M:%S %d.%m.%Y", _time.localtime(session["created_at"])
+            created_str = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.localtime(session["created_at"])
             )
             last_activity_str = "—"
             if session.get("last_activity_at"):
-                last_activity_str = _time.strftime(
-                    "%H:%M:%S %d.%m.%Y",
-                    _time.localtime(session["last_activity_at"]),
+                last_activity_str = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ",
+                    time.localtime(session["last_activity_at"]),
                 )
-            expires_str = _time.strftime(
-                "%H:%M:%S %d.%m.%Y", _time.localtime(session["expires_at"])
+            expires_str = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.localtime(session["expires_at"])
             )
             absolute_str = "—"
             if session.get("absolute_expires_at"):
-                absolute_str = _time.strftime(
-                    "%H:%M:%S %d.%m.%Y",
-                    _time.localtime(session["absolute_expires_at"]),
+                absolute_str = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ",
+                    time.localtime(session["absolute_expires_at"]),
                 )
 
             tags = ()
@@ -992,22 +806,7 @@ class AuthApp:
         ):
             return
 
-        import time as _time
-        now = int(_time.time())
-
-        # Продлеваем runtime-аренду, если сессия наша.
-        if self.current_session_id is not None:
-            conn = get_db_connection()
-            try:
-                if not extend_lease(conn, self.current_session_id, now=now):
-                    # Потеряли аренду — другая proceso использует сессию.
-                    self.status_message_var.set(
-                        "Сессия используется другим экземпляром приложения. "
-                        "Ротация остановлена."
-                    )
-                    return
-            finally:
-                conn.close()
+        now = int(time.time())
 
         if self.access_expires_at - now > _AUTO_REFRESH_LEEWAY_SECONDS:
             self._refresh_job = self.root.after(
@@ -1021,23 +820,12 @@ class AuthApp:
         if self.current_session_id is None or self.refresh_token is None:
             return
 
-        conn = get_db_connection()
         try:
-            private_key = load_private_key(self.store, self.current_session_id)
-            proof = create_proof(
-                private_key,
-                self.current_session_id,
-                "refresh_rotation",
-            )
-
-            result = rotate_refresh_token(
-                conn,
-                self.store,
-                self.signing_key,
-                self.refresh_token,
-                proof,
-            )
-        except (RefreshTokenError, ProofError, SecretStoreError):
+            result = _api_post(f"/sessions/{self.current_session_id}/refresh", {
+                "username": self.current_username,
+                "refresh_token": self.refresh_token,
+            })
+        except (APIError, RuntimeError):
             self.status_message_var.set(
                 "Автоматическое обновление токенов не удалось. "
                 "Попробуйте обновить вручную или войдите снова."
@@ -1046,8 +834,6 @@ class AuthApp:
                 _AUTO_REFRESH_INTERVAL_MS, self.check_token_expiry
             )
             return
-        finally:
-            conn.close()
 
         self.access_token = result["access_token"]
         self.refresh_token = result["refresh_token"]
@@ -1055,6 +841,7 @@ class AuthApp:
         self.refresh_expires_at = result["refresh_expires_at"]
         self.current_session_id = result["session_id"]
 
+        self._save_session_id(self.current_session_id)
         self.update_auth_display()
         self._refresh_job = self.root.after(
             _AUTO_REFRESH_INTERVAL_MS, self.check_token_expiry
@@ -1068,20 +855,8 @@ class AuthApp:
                 pass
             self._refresh_job = None
 
-        # Освобождаем runtime-аренду текущей сессии.
-        if self.current_session_id is not None:
-            conn = get_db_connection()
-            try:
-                release_lease(conn, self.current_session_id)
-            finally:
-                conn.close()
-
-        # Очищаем устойчивое состояние приложения.
-        conn = get_db_connection()
-        try:
-            clear_app_state(conn)
-        finally:
-            conn.close()
+        # Удаляем локальный файл с идентификатором сессии.
+        self._clear_saved_session_id()
 
         self.current_user_id = None
         self.current_username = None

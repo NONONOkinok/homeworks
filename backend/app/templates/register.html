@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Регистрация — Система аутентификации</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="app-container">
+        <header>
+            <h1>Система аутентификации</h1>
+            <p class="subtitle">Регистрация нового пользователя</p>
+        </header>
+
+        <div class="form-container">
+            <h2 style="margin-bottom: 24px; color: #1e293b;">Регистрация</h2>
+            <form method="post" action="/web/auth/register">
+                <div class="form-group">
+                    <label for="username">Логин</label>
+                    <input type="text" id="username" name="username" required placeholder="Введите логин">
+                </div>
+                <div class="form-group">
+                    <label for="password">Пароль</label>
+                    <input type="password" id="password" name="password" required placeholder="Введите пароль">
+                </div>
+                <div class="form-group">
+                    <label for="confirm">Подтверждение пароля</label>
+                    <input type="password" id="confirm" name="confirm" required placeholder="Повторите пароль">
+                </div>
+                <button type="submit" class="btn">Зарегистрироваться</button>
+            </form>
+
+            <p style="margin-top: 20px; text-align: center; color: #64748b;">
+                Уже есть аккаунт? <a href="/" class="link-btn">Войти</a>
+            </p>
+        </div>
+    </div>
+</body>
+</html>
