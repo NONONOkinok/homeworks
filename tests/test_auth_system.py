@@ -247,7 +247,7 @@ class TestDatabase:
             ]
         finally:
             conn.close()
-        assert versions == [1, 2, 3, 4, 5, 6]
+        assert versions == [1, 2, 3, 4, 5, 6, 7]
 
     def test_legacy_users_keep_password_hash(self, tmp_path, monkeypatch):
         """Старая база без user_id обновляется, хеш и логин остаются."""

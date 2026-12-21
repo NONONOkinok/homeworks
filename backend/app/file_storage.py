@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional
 
-from mandatory_levels import get_level_by_id, validate_level_id
+from mandatory_levels import get_security_level_by_id, validate_security_level_id
 
 
 @dataclass(frozen=True)
@@ -155,7 +155,7 @@ class FileStorageService:
         """
         import time
 
-        validate_level_id(security_level_id)
+        validate_security_level_id(security_level_id)
 
         if not file_data:
             raise FileStorageError("empty_file", "Файл не может быть пустым")
@@ -248,7 +248,7 @@ class FileStorageService:
     ) -> list[FileObject]:
         """Возвращает список файлов с возможной фильтрацией."""
         if security_level_id is not None:
-            validate_level_id(security_level_id)
+            validate_security_level_id(security_level_id)
 
         query = """
             SELECT id, owner_id, filename, storage_path, mime_type, size,
@@ -346,7 +346,7 @@ class FileStorageService:
         _validate_object_id(object_id)
 
         if security_level_id is not None:
-            validate_level_id(security_level_id)
+            validate_security_level_id(security_level_id)
 
         now = int(time.time())
 
@@ -436,7 +436,7 @@ class FileStorageService:
         new_security_level_id: int,
     ) -> FileObject:
         """Изменяет уровень конфиденциальности файла."""
-        validate_level_id(new_security_level_id)
+        validate_security_level_id(new_security_level_id)
         return self.update_metadata(object_id, security_level_id=new_security_level_id)
 
     # ------------------------------------------------------------------

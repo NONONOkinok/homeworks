@@ -87,6 +87,13 @@ class SecurityLevelInfo(BaseModel):
     description: str | None = None
 
 
+class IntegrityLevelInfo(BaseModel):
+    id: int
+    name: str
+    level: int
+    description: str | None = None
+
+
 class UserClearanceInfo(BaseModel):
     user_id: str
     security_level_id: int
@@ -102,6 +109,7 @@ class ProtectedObjectInfo(BaseModel):
     mime_type: str | None = None
     size: int | None = None
     security_level_id: int
+    integrity_level_id: int | None = None
     checksum: str | None = None
     created_at: int
     updated_at: int | None = None
@@ -112,6 +120,7 @@ class SessionSecurityStateInfo(BaseModel):
     session_id: str
     initial_level_id: int
     current_hwm_level_id: int
+    current_lwm_level_id: int | None = None
     updated_at: int
 
 
@@ -154,6 +163,7 @@ class FileUploadRequest(BaseModel):
     filename: str
     mime_type: str | None = None
     security_level_id: int = 1
+    integrity_level_id: int | None = None
 
 
 class FileUploadResponse(BaseModel):
@@ -163,6 +173,7 @@ class FileUploadResponse(BaseModel):
     mime_type: str | None = None
     size: int
     security_level_id: int
+    integrity_level_id: int | None = None
     checksum: str | None = None
     created_at: int
 
@@ -174,24 +185,23 @@ class FileInfoResponse(BaseModel):
     mime_type: str | None = None
     size: int | None = None
     security_level_id: int
+    integrity_level_id: int | None = None
     checksum: str | None = None
     created_at: int
     updated_at: int | None = None
     deleted_at: int | None = None
 
 
-class FileListResponse(BaseModel):
-    files: list[FileInfoResponse]
-
-
 class FileMetadataUpdateRequest(BaseModel):
     filename: str | None = None
     mime_type: str | None = None
     security_level_id: int | None = None
+    integrity_level_id: int | None = None
 
 
 class FileClassificationChangeRequest(BaseModel):
     new_security_level_id: int
+    new_integrity_level_id: int | None = None
 
 
 class AccessHistoryResponse(BaseModel):
@@ -211,4 +221,5 @@ class SessionSecurityStateResponse(BaseModel):
     session_id: str
     initial_level_id: int
     current_hwm_level_id: int
+    current_lwm_level_id: int | None = None
     updated_at: int

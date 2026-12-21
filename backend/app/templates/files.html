@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Файловое хранилище — Система аутентификации</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="app-container">
+        <header>
+            <h1>Система аутентификации</h1>
+            <p class="subtitle">Файловое хранилище с мандатным контролем доступа</p>
+        </header>
+
+        <nav style="margin-bottom: 24px; display: flex; gap: 12px; flex-wrap: wrap;">
+            <a href="/" class="link-btn">Войти</a>
+            <a href="/register" class="link-btn">Регистрация</a>
+            <a href="/sessions" class="link-btn">Сессии</a>
+            <a href="/files" class="link-btn" style="color: #2563eb; font-weight: 600;">Файлы</a>
+        </nav>
+
+        <div id="auth-info" style="margin-bottom: 24px; padding: 12px 16px; background: #f8fafc; border-radius: 6px; font-size: 0.9rem; color: #475569; display: none;">
+            <strong>Пользователь:</strong> <span id="ui-username"></span>
+            &nbsp;|&nbsp;
+            <strong>HWM сессии:</strong> <span id="ui-hwm"></span>
+            &nbsp;|&nbsp;
+            <button class="btn-outline" onclick="location.reload()" style="margin-left: 12px;">Обновить</button>
+        </div>
+
+        <div class="sessions-container">
+            <!-- Загрузка файла -->
+            <div style="margin-bottom: 24px;">
+                <h3 style="margin-bottom: 16px; color: #1e293b;">Загрузка файла</h3>
+                <div id="upload-error" class="alert alert-error" style="display: none;"></div>
+                <div id="upload-success" class="alert alert-success" style="display: none;"></div>
+                <form id="upload-form" enctype="multipart/form-data">
+                    <div class="form-group">
+                        <label for="file-input">Файл</label>
+                        <input type="file" id="file-input" name="file" required>
+                    </div>
+                    <div class="form-group" style="display: inline-block; margin-right: 12px; min-width: 150px;">
+                        <label>Уровень конфиденциальности</label>
+                        <select id="security-level" name="security_level_id" style="width: 100%; padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 1rem;">
+                            <option value="1">Публичный</option>
+                            <option value="2">Внутренний</option>
+                            <option value="3">Конфиденциальный</option>
+                            <option value="4">Совершенно секретный</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn" style="width: auto;">Загрузить</button>
+                </form>
+            </div>
+
+            <!-- Список файлов -->
+            <div style="margin-top: 32px;">
+                <h3 style="margin-bottom: 16px; color: #1e293b;">Мои файлы</h3>
+                <div id="files-error" class="alert alert-error" style="display: none;"></div>
+                <div id="files-loading" style="margin-bottom: 16px; color: #64748b;">Загрузка файлов...</div>
+
+                <table class="sessions-table" id="files-table" style="display: none;">
+                    <thead>
+                        <tr>
+                            <th>Имя файла</th>
+                            <th>Уровень конфиденциальности</th>
+                            <th>Размер</th>
+                            <th>Создан</th>
+                            <th>Статус</th>
+                            <th>Действия</th>
+                        </tr>
+                    </thead>
+                    <tbody id="files-table-body">
+                    </tbody>
+                </table>
+
+                <div id="files-empty" class="empty-state" style="display: none;">
+                    <p>Файлы не найдены. Загрузите первый файл.</p>
+                </div>
+            </div>
+        </div>
+
+        <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #e2e8f0; color: #64748b; font-size: 0.9rem;">
+            <p><strong>API endpoints:</strong></p>
+            <ul style="margin-left: 20px; color: #64748b;">
+                <li>POST /api/files/upload — загрузка файла</li>
+                <li>GET /api/files — список файлов</li>
+                <li>GET /api/files/{id} — метаданные файла</li>
+                <li>GET /api/files/{id}/download — скачивание</li>
+                <li>PATCH /api/files/{id} — обновление метаданных</li>
+                <li>DELETE /api/files/{id} — удаление</li>
+                <li>POST /api/files/{id}/classification — изменение классификации</li>
+                <li>GET /api/access-history — история операций</li>
+                <li>GET /api/session-security-state/{session_id} — состояние HWM</li>
+            </ul>
+        </div>
+    </div>
+
+    <script>
+        // Уровни конфиденциальности для отображения
+        const LEVEL_LABELS = {
+            1: 'Публичный',
+            2: 'Внутренний',
+            3: 'Конфиденциальный',
+            4: 'Совершенно секретный',
+        };
+
+        const LEVEL_COLORS = {
+            1: '#10b981',
+            2: '#3b82f6',
+            3: '#f59e0b',
+            4: '#ef4444',
+        };
+
+        // Чтение куки
+        function getCookie(name) {
+            const value = `; ${document.cookie}`;
+            const parts = value.split(`; ${name}=`);
+            if (parts.length === 2) return parts.pop().split(';').shift();
+            return null;
+        }
+
+        // Получение fresh Proof Key перед каждым API-запросом
+        async function getFreshProof() {
+            try {
+                const response = await fetch('/api/web/generate-proof', {
+                    method: 'POST',
+                    credentials: 'include',
+                });
+                if (response.ok) {
+                    const data = await response.json();
+                    return data.proof;
+                }
+            } catch (e) {
+                console.error('Не удалось получить Proof Key:', e);
+            }
+            return null;
+        }
+
+        // Выполнение API-запроса с автоматическим получением Proof Key
+        async function apiRequest(url, options = {}) {
+            const proof = await getFreshProof();
+            if (!proof) {
+                throw new Error('Не удалось получить Proof Key. Войдите в систему снова.');
+            }
+
+            const headers = {
+                ...options.headers,
+                'Authorization': 'Bearer ' + getCookie('web_access_token'),
+                'X-Proof': proof,
+            };
+
+            const response = await fetch(url, {
+                ...options,
+                headers,
+                credentials: 'include',
+            });
+
+            return response;
+        }
+
+        function formatTimestamp(ts) {
+            if (!ts) return '—';
+            return new Date(ts * 1000).toLocaleString('ru-RU');
+        }
+
+        function formatSize(bytes) {
+            if (!bytes) return '—';
+            if (bytes < 1024) return bytes + ' Б';
+            if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' КБ';
+            return (bytes / (1024 * 1024)).toFixed(1) + ' МБ';
+        }
+
+        function showError(elementId, message) {
+            const el = document.getElementById(elementId);
+            el.textContent = message;
+            el.style.display = 'block';
+            setTimeout(() => { el.style.display = 'none'; }, 5000);
+        }
+
+        function showSuccess(elementId, message) {
+            const el = document.getElementById(elementId);
+            el.textContent = message;
+            el.style.display = 'block';
+            setTimeout(() => { el.style.display = 'none'; }, 5000);
+        }
+
+        async function loadAuthInfo() {
+            const username = getCookie('username');
+            const hwmCookie = getCookie('web_hwm_level');
+
+            const infoEl = document.getElementById('auth-info');
+            if (username) {
+                infoEl.style.display = 'block';
+                document.getElementById('ui-username').textContent = username;
+                document.getElementById('ui-hwm').textContent = hwmCookie || '—';
+            } else {
+                infoEl.style.display = 'none';
+            }
+        }
+
+        async function loadFiles() {
+            const loadingEl = document.getElementById('files-loading');
+            const tableEl = document.getElementById('files-table');
+            const emptyEl = document.getElementById('files-empty');
+            const bodyEl = document.getElementById('files-table-body');
+
+            loadingEl.style.display = 'block';
+            tableEl.style.display = 'none';
+            emptyEl.style.display = 'none';
+
+            try {
+                const response = await apiRequest('/api/files');
+                if (!response.ok) {
+                    if (response.status === 401 || response.status === 403) {
+                        showError('files-error', 'Не авторизован. Войдите в систему.');
+                        return;
+                    }
+                    throw new Error('Ошибка загрузки файлов');
+                }
+
+                const data = await response.json();
+                const files = data.files || [];
+
+                loadingEl.style.display = 'none';
+
+                if (files.length === 0) {
+                    emptyEl.style.display = 'block';
+                    return;
+                }
+
+                tableEl.style.display = 'table';
+                bodyEl.innerHTML = '';
+
+                files.forEach(f => {
+                    const tr = document.createElement('tr');
+                    const levelColor = LEVEL_COLORS[f.security_level_id] || '#64748b';
+                    const levelLabel = LEVEL_LABELS[f.security_level_id] || 'Неизвестно';
+
+                    tr.innerHTML = `
+                        <td>
+                            <span class="session-id">${escapeHtml(f.filename)}</span>
+                        </td>
+                        <td>
+                            <span class="status-badge" style="background-color: ${levelColor}22; color: ${levelColor}; border: 1px solid ${levelColor};">
+                                ${levelLabel}
+                            </span>
+                        </td>
+                        <td><span class="timestamp">${formatSize(f.size)}</span></td>
+                        <td><span class="timestamp">${formatTimestamp(f.created_at)}</span></td>
+                        <td>
+                            <span class="status-badge status-active">Активен</span>
+                        </td>
+                        <td>
+                            <button class="btn-outline" onclick="downloadFile('${escapeHtml(f.object_id)}', '${escapeHtml(f.filename)}')" style="margin-right: 6px;">Скачать</button>
+                            <button class="btn-outline" onclick="deleteFile('${escapeHtml(f.object_id)}', '${escapeHtml(f.filename)}')" style="color: #dc2626; border-color: #dc2626;">Удалить</button>
+                        </td>
+                    `;
+                    bodyEl.appendChild(tr);
+                });
+            } catch (err) {
+                loadingEl.style.display = 'none';
+                showError('files-error', err.message || 'Не удалось загрузить файлы');
+            }
+        }
+
+        async function downloadFile(objectId, filename) {
+            try {
+                const response = await apiRequest(`/api/files/${objectId}/download`);
+                if (!response.ok) {
+                    if (response.status === 403) {
+                        showError('files-error', 'Доступ запрещен: недостаточно прав для скачивания этого файла.');
+                        return;
+                    }
+                    if (response.status === 404) {
+                        showError('files-error', 'Файл не найден.');
+                        return;
+                    }
+                    throw new Error('Ошибка скачивания');
+                }
+
+                const blob = await response.blob();
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = filename;
+                document.body.appendChild(a);
+                a.click();
+                window.URL.revokeObjectURL(url);
+                document.body.removeChild(a);
+                showSuccess('upload-success', 'Файл скачан.');
+            } catch (err) {
+                showError('files-error', err.message || 'Ошибка скачивания файла.');
+            }
+        }
+
+        async function deleteFile(objectId, filename) {
+            if (!confirm(`Удалить файл "${filename}"?`)) return;
+
+            try {
+                const response = await apiRequest(`/api/files/${objectId}`, {
+                    method: 'DELETE',
+                });
+                if (!response.ok) {
+                    if (response.status === 403) {
+                        showError('files-error', 'Доступ запрещен: недостаточно прав для удаления этого файла.');
+                        return;
+                    }
+                    throw new Error('Ошибка удаления');
+                }
+                showSuccess('upload-success', 'Файл удален.');
+                loadFiles();
+            } catch (err) {
+                showError('files-error', err.message || 'Ошибка удаления файла.');
+            }
+        }
+
+        async function loadHWM() {
+            const sessionId = getCookie('session_id');
+            if (!sessionId) return;
+
+            try {
+                const response = await apiRequest(`/api/session-security-state/${sessionId}`);
+                if (response.ok) {
+                    const data = await response.json();
+                    document.getElementById('ui-hwm').textContent = data.current_hwm_level_id;
+                    // Сохраняем HWM в куке для отображения
+                    document.cookie = `web_hwm_level=${data.current_hwm_level_id}; path=/; max-age=3600`;
+                }
+            } catch (e) {
+                // Игнорируем ошибки загрузки HWM
+            }
+        }
+
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
+        // Инициализация при загрузке страницы
+        document.addEventListener('DOMContentLoaded', function() {
+            loadAuthInfo();
+            loadHWM();
+            loadFiles();
+
+            const form = document.getElementById('upload-form');
+            const fileInput = document.getElementById('file-input');
+            const errorEl = document.getElementById('upload-error');
+            const successEl = document.getElementById('upload-success');
+
+            form.addEventListener('submit', async function(e) {
+                e.preventDefault();
+                errorEl.style.display = 'none';
+                successEl.style.display = 'none';
+
+                const file = fileInput.files[0];
+                if (!file) {
+                    showError('upload-error', 'Выберите файл для загрузки.');
+                    return;
+                }
+
+                const formData = new FormData();
+                formData.append('file', file);
+                formData.append('security_level_id', document.getElementById('security-level').value);
+
+                const submitBtn = form.querySelector('button[type="submit"]');
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Загрузка...';
+
+                try {
+                    const proof = await getFreshProof();
+                    if (!proof) {
+                        showError('upload-error', 'Не удалось получить Proof Key. Войдите в систему снова.');
+                        return;
+                    }
+
+                    const response = await fetch('/api/files/upload', {
+                        method: 'POST',
+                        headers: {
+                            'Authorization': 'Bearer ' + getCookie('web_access_token'),
+                            'X-Proof': proof,
+                        },
+                        body: formData,
+                        credentials: 'include',
+                    });
+
+                    if (!response.ok) {
+                        if (response.status === 403) {
+                            const errData = await response.json();
+                            showError('upload-error', errData.detail || 'Доступ запрещен.');
+                            return;
+                        }
+                        if (response.status === 400) {
+                            const errData = await response.json();
+                            showError('upload-error', errData.detail || 'Неверный запрос.');
+                            return;
+                        }
+                        throw new Error('Ошибка загрузки файла');
+                    }
+
+                    const data = await response.json();
+                    showSuccess('upload-success', `Файл "${data.filename}" загружен (уровень: ${LEVEL_LABELS[data.security_level_id]}).`);
+                    form.reset();
+                    loadFiles();
+                    loadHWM();
+                } catch (err) {
+                    showError('upload-error', err.message || 'Ошибка загрузки файла.');
+                } finally {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = 'Загрузить';
+                }
+            });
+        });
+    </script>
+</body>
+</html>

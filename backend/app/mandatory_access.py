@@ -19,11 +19,11 @@ from typing import Final
 
 from mandatory_levels import (
     SecurityLevel,
-    compare_levels,
-    get_level_by_id,
-    is_level_at_least,
-    is_level_at_most,
-    validate_level_id,
+    compare_security_levels,
+    get_security_level_by_id,
+    is_security_level_at_least,
+    is_security_level_at_most,
+    validate_security_level_id,
 )
 
 # Операции доступа.
@@ -361,9 +361,9 @@ class MandatoryAccessService:
                 )
                 return decision
 
-        validate_level_id(object_level_id)
-        validate_level_id(user_clearance_level_id)
-        validate_level_id(session_hwm_level_id)
+        validate_security_level_id(object_level_id)
+        validate_security_level_id(user_clearance_level_id)
+        validate_security_level_id(session_hwm_level_id)
 
         # 5. Логика по операциям.
         new_hwm_level_id = session_hwm_level_id
@@ -372,7 +372,7 @@ class MandatoryAccessService:
 
         if operation in (OPERATION_READ, OPERATION_DOWNLOAD):
             # No Read Up: уровень объекта не должен превышать постоянный допуск пользователя.
-            if not is_level_at_least(user_clearance_level_id, object_level_id):
+            if not is_security_level_at_least(user_clearance_level_id, object_level_id):
                 reason = (
                     f"Чтение запрещено: уровень объекта выше постоянного допуска пользователя "
                     f"(объект={object_level_id}, допуск={user_clearance_level_id})"
@@ -381,7 +381,7 @@ class MandatoryAccessService:
             else:
                 allowed = True
                 # Если уровень объекта выше текущего HWM — повышаем HWM.
-                if compare_levels(object_level_id, session_hwm_level_id) > 0:
+                if compare_security_levels(object_level_id, session_hwm_level_id) > 0:
                     new_hwm_level_id = object_level_id
                     reason = f"Чтение разрешено. HWM повышен с {session_hwm_level_id} до {object_level_id}"
                 else:
@@ -390,7 +390,7 @@ class MandatoryAccessService:
         elif operation in (OPERATION_WRITE, OPERATION_UPDATE):
             # No Write Down: уровень объекта не должен быть ниже текущего HWM сессии.
             # Пользователь может писать только в объекты на уровне >= своего HWM.
-            if not is_level_at_least(object_level_id, session_hwm_level_id):
+            if not is_security_level_at_least(object_level_id, session_hwm_level_id):
                 reason = (
                     f"Запись запрещена: уровень объекта ниже текущего HWM сессии "
                     f"(объект={object_level_id}, HWM={session_hwm_level_id})"
@@ -403,7 +403,7 @@ class MandatoryAccessService:
         elif operation == OPERATION_DELETE:
             # Удаление требует отдельных полномочий — не авто-разрешено по чтению/записи.
             # Базовая проверка: уровень объекта не ниже HWM (нельзя удалять ниже своего уровня).
-            if not is_level_at_least(object_level_id, session_hwm_level_id):
+            if not is_security_level_at_least(object_level_id, session_hwm_level_id):
                 reason = (
                     f"Удаление запрещено: уровень объекта ниже текущего HWM сессии "
                     f"(объект={object_level_id}, HWM={session_hwm_level_id})"

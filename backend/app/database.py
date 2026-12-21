@@ -24,6 +24,7 @@ _SESSION_TABLES = 3
 _PROOF_KEY_TABLES = 4
 _SESSION_STATE_EXTENSIONS = 5
 _MANDATORY_ACCESS = 6
+_INTEGRITY_LEVELS = 7
 
 
 def migrate(conn) -> None:
@@ -54,6 +55,10 @@ def migrate(conn) -> None:
     if _MANDATORY_ACCESS not in applied:
         _migrate_mandatory_access(conn)
         _mark(conn, _MANDATORY_ACCESS)
+
+    if _INTEGRITY_LEVELS not in applied:
+        _migrate_integrity_levels(conn)
+        _mark(conn, _INTEGRITY_LEVELS)
 
 
 def _ensure_migration_table(conn) -> None:
@@ -464,6 +469,78 @@ def _migrate_mandatory_access(conn) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_access_history_created ON access_history(created_at)"
     )
+
+
+def _migrate_integrity_levels(conn) -> None:
+    """
+    Таблицы и колонки для будущей поддержки модели целостности Biba.
+
+    Метки целостности хранятся ОТДЕЛЬНО от меток конфиденциальности
+    Белла-ЛаПадулы, чтобы не смешивать разные концепции безопасности.
+
+    - integrity_levels: справочник уровней целостности (для Biba).
+    - protected_objects.integrity_level_id: уровень целостности файла.
+    - session_security_state.current_lwm_level_id: Low Water Mark сессии
+      (аналог HWM для целостности — не понижается при записи).
+
+    В текущем этапе таблицы создаются, но логика проверки целостности
+    (No Read Down / No Write Up) ещё не реализуется.
+    """
+    # Справочник уровней целостности (Biba).
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS integrity_levels (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            level INTEGER NOT NULL UNIQUE,
+            description TEXT
+        )
+        """
+    )
+
+    # Заполняем справочник уровнями по умолчанию (если ещё пуст).
+    existing = conn.execute("SELECT COUNT(*) FROM integrity_levels").fetchone()[0]
+    if existing == 0:
+        conn.execute(
+            """
+            INSERT INTO integrity_levels (id, name, level, description) VALUES
+                (1, 'untrusted', 1, 'Недоверенный уровень целостности'),
+                (2, 'low', 2, 'Низкий уровень целостности'),
+                (3, 'medium', 3, 'Средний уровень целостности'),
+                (4, 'high', 4, 'Высокий уровень целостности'),
+                (5, 'system', 5, 'Системный уровень целостности')
+            """
+        )
+
+    # Добавляем колонку уровня целостности в protected_objects.
+    # Это отдельная метка, не связанная с security_level_id (конфиденциальность).
+    try:
+        conn.execute(
+            "ALTER TABLE protected_objects ADD COLUMN integrity_level_id INTEGER REFERENCES integrity_levels(id)"
+        )
+    except sqlite3.OperationalError:
+        # Колонка уже существует — игнорируем (повторный запуск миграции).
+        pass
+
+    # Добавляем колонку Low Water Mark в session_security_state.
+    # LWM — аналог HWM для модели целостности: при записи в объект с более
+    # высоким уровнем целостности LWM повышается и не понижается.
+    try:
+        conn.execute(
+            "ALTER TABLE session_security_state ADD COLUMN current_lwm_level_id INTEGER REFERENCES integrity_levels(id)"
+        )
+    except sqlite3.OperationalError:
+        # Колонка уже существует — игнорируем.
+        pass
+
+    # Индексы для новых колонок.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_protected_objects_integrity ON protected_objects(integrity_level_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_session_security_state_lwm ON session_security_state(current_lwm_level_id)"
+    )
+
 
 
 def get_db_connection() -> sqlite3.Connection:

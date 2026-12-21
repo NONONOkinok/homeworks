@@ -37,7 +37,7 @@ from app.mandatory_access import (
     OPERATION_DELETE,
     OPERATION_DOWNLOAD,
     OPERATION_CHANGE_CLASSIFICATION,
-    is_level_at_least,
+    is_security_level_at_least,
 )
 from app.models import (
     RegisterRequest, RegisterResponse,
@@ -513,11 +513,58 @@ async def web_login(request: Request):
     finally:
         conn.close()
 
+    # Генерируем Proof Key для веб-UI (доступен JavaScript для чтения из куки)
+    conn2 = _get_conn()
+    try:
+        private_key = load_private_key(store, result["session_id"])
+        web_proof = create_proof(private_key, result["session_id"], "access_refresh")
+    except (ProofError, SecretStoreError):
+        web_proof = ""
+    finally:
+        conn2.close()
+
     response = RedirectResponse(url="/sessions", status_code=303)
     response.set_cookie(key="session_id", value=result["session_id"], httponly=True)
     response.set_cookie(key="username", value=username)
     response.set_cookie(key="refresh_token", value=result["refresh_token"], httponly=True)
+    # Доступные JavaScript куки для работы с файловым хранилищем через API
+    response.set_cookie(key="web_access_token", value=result["access_token"], httponly=False)
+    response.set_cookie(key="web_proof", value=web_proof, httponly=False)
     return response
+
+
+@router.post("/web/generate-proof")
+async def web_generate_proof(request: Request):
+    """Генерирует новый Proof Key для текущей веб-сессии.
+
+    Возвращает proof строку, которую клиент может использовать
+    для одного вызова API файловое хранилище.
+    """
+    session_id = request.cookies.get("session_id")
+    if not session_id:
+        raise HTTPException(status_code=401, detail="Сессия не найдена")
+
+    conn = _get_conn()
+    store = _get_store()
+    try:
+        # Проверяем что сессия активна
+        row = conn.execute(
+            "SELECT state FROM sessions WHERE id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None or row["state"] != "active":
+            raise HTTPException(status_code=401, detail="Сессия не активна")
+
+        private_key = load_private_key(store, session_id)
+        proof = create_proof(private_key, session_id, "access_refresh")
+    except (ProofError, SecretStoreError) as exc:
+        raise HTTPException(status_code=500, detail="Не удалось сгенерировать Proof Key")
+    except HTTPException:
+        raise
+    finally:
+        conn.close()
+
+    return {"proof": proof}
 
 
 # =====================================================================
@@ -565,7 +612,7 @@ async def api_upload_file(
 
         # 3. Проверяем допуск пользователя — новый файл не может быть выше допуска
         user_clearance = ms._get_user_clearance(user_id)
-        if not is_level_at_least(user_clearance, security_level_id):
+        if not is_security_level_at_least(user_clearance, security_level_id):
             raise HTTPException(
                 status_code=403,
                 detail="Уровень файла превышает допуск пользователя",
@@ -575,7 +622,7 @@ async def api_upload_file(
         session_hwm = ms._get_session_hwm_level_id(session_id)
         if session_hwm is None:
             session_hwm = user_clearance
-        if not is_level_at_least(security_level_id, session_hwm):
+        if not is_security_level_at_least(security_level_id, session_hwm):
             raise HTTPException(
                 status_code=403,
                 detail="Нельзя создать файл ниже текущего HWM сессии",
@@ -767,7 +814,7 @@ async def api_update_file_metadata(
 
         # 6. Пользователь не может установить уровень выше своего допуска
         user_clearance = ms._get_user_clearance(user_id)
-        if not is_level_at_least(user_clearance, new_level_id):
+        if not is_security_level_at_least(user_clearance, new_level_id):
             raise HTTPException(
                 status_code=403,
                 detail="Уровень файла превышает допуск пользователя",
@@ -924,6 +971,49 @@ async def api_access_history(
         conn.close()
 
 
+@router.get("/admin/access-history", response_model=list[AccessHistoryResponse])
+async def api_admin_access_history(
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+    limit: int = 500,
+):
+    """Получить полную историю операций мандатного доступа (все пользователи).
+
+    Записи аудита доступны только на чтение — через API нет способа
+    изменить или удалить существующие записи.
+    """
+    conn = _get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, user_id, session_id, object_id, operation, result, reason,
+                   previous_level_id, new_level_id, created_at
+            FROM access_history
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+        return [
+            AccessHistoryResponse(
+                id=r["id"],
+                user_id=r["user_id"],
+                session_id=r["session_id"],
+                object_id=r["object_id"],
+                operation=r["operation"],
+                result=r["result"],
+                reason=r["reason"],
+                previous_level_id=r["previous_level_id"],
+                new_level_id=r["new_level_id"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
 @router.get("/session-security-state/{session_id}", response_model=SessionSecurityStateResponse)
 async def api_session_security_state(
     session_id: str,
@@ -973,8 +1063,20 @@ async def web_register(request: Request):
     finally:
         conn.close()
 
+    # Генерируем Proof Key для веб-UI
+    conn2 = _get_conn()
+    try:
+        private_key = load_private_key(store, result["session_id"])
+        web_proof = create_proof(private_key, result["session_id"], "access_refresh")
+    except (ProofError, SecretStoreError):
+        web_proof = ""
+    finally:
+        conn2.close()
+
     response = RedirectResponse(url="/sessions", status_code=303)
     response.set_cookie(key="session_id", value=result["session_id"], httponly=True)
     response.set_cookie(key="username", value=username)
     response.set_cookie(key="refresh_token", value=result["refresh_token"], httponly=True)
+    response.set_cookie(key="web_access_token", value=result["access_token"], httponly=False)
+    response.set_cookie(key="web_proof", value=web_proof, httponly=False)
     return response

@@ -579,8 +579,8 @@ class MandatoryService:
         current_level = file_info.security_level_id
 
         # 4. Нельзя понижать уровень (обход ограничений).
-        from mandatory_levels import compare_levels
-        if compare_levels(new_security_level_id, current_level) < 0:
+        from mandatory_levels import compare_security_levels
+        if compare_security_levels(new_security_level_id, current_level) < 0:
             raise MandatoryServiceError(
                 "classification_downgrade",
                 "Нельзя понизить уровень конфиденциальности файла",
@@ -589,7 +589,7 @@ class MandatoryService:
 
         # 5. Пользователь не может установить уровень выше своего допуска.
         user_clearance = self._get_user_clearance(user_id)
-        if compare_levels(new_security_level_id, user_clearance) > 0:
+        if compare_security_levels(new_security_level_id, user_clearance) > 0:
             raise MandatoryServiceError(
                 "clearance_exceeded",
                 "Уровень файла превышает допуск пользователя",
@@ -675,10 +675,10 @@ class MandatoryService:
         files = self.fs.list_files(owner_id=user_id, include_deleted=False)
 
         # Фильтруем по допуску (No Read Up для списка).
-        from mandatory_levels import is_level_at_least
+        from mandatory_levels import is_security_level_at_least
         accessible = [
             f for f in files
-            if is_level_at_least(user_clearance, f.security_level_id)
+            if is_security_level_at_least(user_clearance, f.security_level_id)
         ]
 
         decision = AccessDecision(

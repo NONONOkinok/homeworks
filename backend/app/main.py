@@ -55,3 +55,9 @@ async def web_register(request: Request):
 async def web_sessions(request: Request):
     """Страница управления сессиями."""
     return _render_html("sessions.html")
+
+
+@app.get("/files", response_class=HTMLResponse)
+async def web_files(request: Request):
+    """Страница файловое хранилище."""
+    return _render_html("files.html")
