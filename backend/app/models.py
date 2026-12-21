@@ -146,3 +146,69 @@ class AccessCheckResponse(BaseModel):
     session_hwm_level_id: int
     new_hwm_level_id: int | None = None
     reason: str | None = None
+
+
+# --- Схемы файловое хранилище ---
+
+class FileUploadRequest(BaseModel):
+    filename: str
+    mime_type: str | None = None
+    security_level_id: int = 1
+
+
+class FileUploadResponse(BaseModel):
+    object_id: str
+    filename: str
+    storage_path: str
+    mime_type: str | None = None
+    size: int
+    security_level_id: int
+    checksum: str | None = None
+    created_at: int
+
+
+class FileInfoResponse(BaseModel):
+    object_id: str
+    filename: str
+    storage_path: str
+    mime_type: str | None = None
+    size: int | None = None
+    security_level_id: int
+    checksum: str | None = None
+    created_at: int
+    updated_at: int | None = None
+    deleted_at: int | None = None
+
+
+class FileListResponse(BaseModel):
+    files: list[FileInfoResponse]
+
+
+class FileMetadataUpdateRequest(BaseModel):
+    filename: str | None = None
+    mime_type: str | None = None
+    security_level_id: int | None = None
+
+
+class FileClassificationChangeRequest(BaseModel):
+    new_security_level_id: int
+
+
+class AccessHistoryResponse(BaseModel):
+    id: int
+    user_id: str
+    session_id: str | None = None
+    object_id: str | None = None
+    operation: str
+    result: str
+    reason: str | None = None
+    previous_level_id: int | None = None
+    new_level_id: int | None = None
+    created_at: int
+
+
+class SessionSecurityStateResponse(BaseModel):
+    session_id: str
+    initial_level_id: int
+    current_hwm_level_id: int
+    updated_at: int

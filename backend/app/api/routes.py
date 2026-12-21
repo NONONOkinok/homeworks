@@ -1,13 +1,15 @@
-"""Маршруты бэкенд-API: регистрация, вход, управление сессиями, ротация токенов."""
+"""Маршруты бэкенд-API: регистрация, вход, управление сессиями, ротация токенов, файловое хранилище."""
 
 from __future__ import annotations
 
 import sqlite3
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Request, Form
-from fastapi.responses import RedirectResponse
+from fastapi import APIRouter, HTTPException, Request, Form, UploadFile, File
+from fastapi.responses import RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import Depends
 
 from app.database import get_db_connection, init_db
 from app.secret_store import KeyringSecretStore, SecretStoreError, load_or_create_signing_key
@@ -26,6 +28,17 @@ from app.session_manager import (
 from app.refresh_token import RefreshTokenError, rotate_refresh_token
 from app.token_manager import AccessTokenError
 from app.proof_manager import ProofError, create_proof, load_private_key
+from app.mandatory_service import MandatoryService, MandatoryServiceError
+from app.file_storage import FileStorageService, FileStorageError
+from app.mandatory_access import (
+    OPERATION_READ,
+    OPERATION_WRITE,
+    OPERATION_UPDATE,
+    OPERATION_DELETE,
+    OPERATION_DOWNLOAD,
+    OPERATION_CHANGE_CLASSIFICATION,
+    is_level_at_least,
+)
 from app.models import (
     RegisterRequest, RegisterResponse,
     LoginRequest, LoginResponse,
@@ -33,6 +46,13 @@ from app.models import (
     RefreshResponse, RevokeResponse,
     RestoreRequest, RestoreResponse,
     ErrorResponse,
+    SecurityLevelInfo, UserClearanceInfo,
+    ProtectedObjectInfo, SessionSecurityStateInfo, AccessHistoryInfo,
+    AccessCheckRequest, AccessCheckResponse,
+    FileUploadRequest, FileUploadResponse,
+    FileInfoResponse, FileListResponse,
+    FileMetadataUpdateRequest, FileClassificationChangeRequest,
+    AccessHistoryResponse, SessionSecurityStateResponse,
 )
 
 router = APIRouter()
@@ -41,6 +61,8 @@ templates = Jinja2Templates(directory="app/templates")
 
 # Кэш секрета подписи (загружается один раз при старте)
 _signing_key: bytes | None = None
+
+security = HTTPBearer(auto_error=False)
 
 
 def _get_signing_key() -> bytes:
@@ -57,6 +79,12 @@ def _get_store() -> KeyringSecretStore:
 
 def _get_conn() -> sqlite3.Connection:
     return get_db_connection()
+
+
+def _get_mandatory_service(conn: sqlite3.Connection) -> MandatoryService:
+    store = _get_store()
+    signing_key = _get_signing_key()
+    return MandatoryService(conn, store, signing_key)
 
 
 def _handle_session_error(exc: SessionError) -> HTTPException:
@@ -490,6 +518,433 @@ async def web_login(request: Request):
     response.set_cookie(key="username", value=username)
     response.set_cookie(key="refresh_token", value=result["refresh_token"], httponly=True)
     return response
+
+
+# =====================================================================
+# Файловое хранилище — API маршруты
+# Все маршруты требуют Authorization: Bearer <access_token> и
+# заголовок X-Proof для подтверждения владения сессией.
+# =====================================================================
+
+
+def _require_auth(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> str:
+    if credentials is None:
+        raise HTTPException(status_code=401, detail="Требуется токен доступа")
+    return credentials.credentials
+
+
+def _require_proof(x_proof: Optional[str] = None) -> str:
+    if not x_proof:
+        raise HTTPException(status_code=400, detail="Требуется Proof Key (X-Proof)")
+    return x_proof
+
+
+@router.post("/files/upload", response_model=FileUploadResponse)
+async def api_upload_file(
+    file: UploadFile = File(...),
+    security_level_id: int = Form(1),
+    filename_override: Optional[str] = Form(None),
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+):
+    """Загрузить файл в хранилище с мандатной проверкой доступа."""
+    conn = _get_conn()
+    ms = _get_mandatory_service(conn)
+
+    try:
+        file_data = await file.read()
+        original_name = filename_override or file.filename or "unknown"
+
+        # 1. Авторизация сессии
+        auth_result = ms._authorize_session(access_token)
+        user_id = auth_result["user_id"]
+        session_id = auth_result["session_id"]
+
+        # 2. Proof Key
+        ms._verify_proof(session_id, proof, OPERATION_WRITE)
+
+        # 3. Проверяем допуск пользователя — новый файл не может быть выше допуска
+        user_clearance = ms._get_user_clearance(user_id)
+        if not is_level_at_least(user_clearance, security_level_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Уровень файла превышает допуск пользователя",
+            )
+
+        # 4. HWM проверка: новый файл не может быть ниже текущего HWM (No Write Down)
+        session_hwm = ms._get_session_hwm_level_id(session_id)
+        if session_hwm is None:
+            session_hwm = user_clearance
+        if not is_level_at_least(security_level_id, session_hwm):
+            raise HTTPException(
+                status_code=403,
+                detail="Нельзя создать файл ниже текущего HWM сессии",
+            )
+
+        # 5. Загружаем файл
+        fs = FileStorageService(conn)
+        uploaded = fs.upload_file(
+            owner_id=user_id,
+            original_filename=original_name,
+            file_data=file_data,
+            mime_type=file.content_type,
+            security_level_id=security_level_id,
+        )
+
+        # 6. Логируем успешную операцию
+        import time
+        now = int(time.time())
+        ms._record_access_history(
+            user_id, session_id, uploaded.id, OPERATION_WRITE,
+            "allowed", "Файл загружен",
+            session_hwm, None, now,
+        )
+        ms._record_security_event(
+            "mandatory_write", "allowed", user_id, session_id, uploaded.id,
+            "Файл загружен", now,
+        )
+
+        return FileUploadResponse(
+            object_id=uploaded.id,
+            filename=uploaded.filename,
+            storage_path=uploaded.storage_path,
+            mime_type=uploaded.mime_type,
+            size=uploaded.size,
+            security_level_id=uploaded.security_level_id,
+            checksum=uploaded.checksum,
+            created_at=uploaded.created_at,
+        )
+    except MandatoryServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except FileStorageError as exc:
+        raise HTTPException(status_code=400, detail=exc.message)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        conn.close()
+
+
+@router.get("/files", response_model=FileListResponse)
+async def api_list_files(
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+):
+    """Получить список файлов пользователя с мандатной проверкой."""
+    conn = _get_conn()
+    ms = _get_mandatory_service(conn)
+    try:
+        decision, files = ms.check_file_list(access_token)
+        return FileListResponse(
+            files=[
+                FileInfoResponse(
+                    object_id=f.id,
+                    filename=f.filename,
+                    storage_path=f.storage_path,
+                    mime_type=f.mime_type,
+                    size=f.size,
+                    security_level_id=f.security_level_id,
+                    checksum=f.checksum,
+                    created_at=f.created_at,
+                    updated_at=f.updated_at,
+                    deleted_at=f.deleted_at,
+                )
+                for f in files
+            ]
+        )
+    finally:
+        conn.close()
+
+
+@router.get("/files/{object_id}", response_model=FileInfoResponse)
+async def api_get_file_info(
+    object_id: str,
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+):
+    """Получить метаданные файла."""
+    conn = _get_conn()
+    fs = FileStorageService(conn)
+    try:
+        info = fs.get_file_info(object_id)
+        return FileInfoResponse(
+            object_id=info.id,
+            filename=info.filename,
+            storage_path=info.storage_path,
+            mime_type=info.mime_type,
+            size=info.size,
+            security_level_id=info.security_level_id,
+            checksum=info.checksum,
+            created_at=info.created_at,
+            updated_at=info.updated_at,
+            deleted_at=info.deleted_at,
+        )
+    except FileStorageError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail="Файл не найден")
+        raise HTTPException(status_code=400, detail=exc.message)
+    finally:
+        conn.close()
+
+
+@router.get("/files/{object_id}/download")
+async def api_download_file(
+    object_id: str,
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+):
+    """Скачать файл с мандатной проверкой доступа."""
+    conn = _get_conn()
+    ms = _get_mandatory_service(conn)
+    try:
+        decision, data = ms.check_file_read(access_token, object_id, proof)
+        info = decision  # check_file_read уже загрузил файл
+        # Нужно получить метаданные для content-type и filename
+        fs = FileStorageService(conn)
+        file_info = fs.get_file_info(object_id)
+        return Response(
+            content=data,
+            media_type=file_info.mime_type or "application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{file_info.filename}"',
+                "X-Object-ID": object_id,
+            },
+        )
+    except MandatoryServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except FileStorageError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail="Файл не найден")
+        if exc.code == "checksum_mismatch":
+            raise HTTPException(status_code=500, detail="Ошибка целостности файла")
+        raise HTTPException(status_code=400, detail=exc.message)
+    finally:
+        conn.close()
+
+
+@router.patch("/files/{object_id}", response_model=FileInfoResponse)
+async def api_update_file_metadata(
+    object_id: str,
+    req: FileMetadataUpdateRequest,
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+):
+    """Обновить метаданные файла с мандатной проверкой (WRITE)."""
+    conn = _get_conn()
+    ms = _get_mandatory_service(conn)
+    fs = FileStorageService(conn)
+    try:
+        # 1. Авторизация
+        auth_result = ms._authorize_session(access_token)
+        user_id = auth_result["user_id"]
+        session_id = auth_result["session_id"]
+
+        # 2. Proof Key
+        ms._verify_proof(session_id, proof, OPERATION_WRITE)
+
+        # 3. Проверяем существование файла
+        try:
+            file_info = fs.get_file_info(object_id)
+        except FileStorageError as exc:
+            if exc.code == "not_found":
+                raise HTTPException(status_code=404, detail="Файл не найден")
+            raise HTTPException(status_code=400, detail=exc.message)
+
+        # 4. Определяем новый уровень классификации
+        new_level_id = req.security_level_id if req.security_level_id is not None else file_info.security_level_id
+
+        # 5. Мандатная проверка WRITE (No Write Down: новый уровень >= HWM)
+        decision = ms.mas.check_access(
+            user_id=user_id,
+            session_id=session_id,
+            operation=OPERATION_WRITE,
+            object_id=object_id,
+            object_level_id=new_level_id,
+        )
+        if not decision.allowed:
+            raise HTTPException(status_code=403, detail=decision.reason or "Запись запрещена")
+
+        # 6. Пользователь не может установить уровень выше своего допуска
+        user_clearance = ms._get_user_clearance(user_id)
+        if not is_level_at_least(user_clearance, new_level_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Уровень файла превышает допуск пользователя",
+            )
+
+        # 7. Обновляем метаданные
+        updated = fs.update_metadata(
+            object_id,
+            filename=req.filename,
+            mime_type=req.mime_type,
+            security_level_id=new_level_id,
+        )
+
+        # 8. Логируем
+        import time
+        now = int(time.time())
+        ms._record_access_history(
+            user_id, session_id, object_id, OPERATION_UPDATE,
+            "allowed", "Метаданные обновлены",
+            decision.session_hwm_level_id, None, now,
+        )
+        ms._record_security_event(
+            "mandatory_update", "allowed", user_id, session_id, object_id,
+            "Метаданные обновлены", now,
+        )
+
+        return FileInfoResponse(
+            object_id=updated.id,
+            filename=updated.filename,
+            storage_path=updated.storage_path,
+            mime_type=updated.mime_type,
+            size=updated.size,
+            security_level_id=updated.security_level_id,
+            checksum=updated.checksum,
+            created_at=updated.created_at,
+            updated_at=updated.updated_at,
+            deleted_at=updated.deleted_at,
+        )
+    except HTTPException:
+        raise
+    except MandatoryServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except FileStorageError as exc:
+        raise HTTPException(status_code=400, detail=exc.message)
+    finally:
+        conn.close()
+
+
+@router.delete("/files/{object_id}", response_model=dict)
+async def api_delete_file(
+    object_id: str,
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+):
+    """Удалить файл с мандатной проверкой доступа."""
+    conn = _get_conn()
+    ms = _get_mandatory_service(conn)
+    try:
+        decision = ms.check_file_delete(access_token, object_id, proof)
+        return {"ok": True, "object_id": object_id}
+    except MandatoryServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except FileStorageError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail="Файл не найден")
+        raise HTTPException(status_code=400, detail=exc.message)
+    finally:
+        conn.close()
+
+
+@router.post("/files/{object_id}/classification", response_model=FileInfoResponse)
+async def api_change_classification(
+    object_id: str,
+    req: FileClassificationChangeRequest,
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+):
+    """Изменить уровень конфиденциальности файла."""
+    conn = _get_conn()
+    ms = _get_mandatory_service(conn)
+    try:
+        decision = ms.check_file_change_classification(
+            access_token, object_id, req.new_security_level_id, proof
+        )
+        info = fs_get_info = None
+        # Получаем обновлённые метаданные
+        fs = FileStorageService(conn)
+        file_info = fs.get_file_info(object_id)
+        return FileInfoResponse(
+            object_id=file_info.id,
+            filename=file_info.filename,
+            storage_path=file_info.storage_path,
+            mime_type=file_info.mime_type,
+            size=file_info.size,
+            security_level_id=file_info.security_level_id,
+            checksum=file_info.checksum,
+            created_at=file_info.created_at,
+            updated_at=file_info.updated_at,
+            deleted_at=file_info.deleted_at,
+        )
+    except MandatoryServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except FileStorageError as exc:
+        if exc.code == "not_found":
+            raise HTTPException(status_code=404, detail="Файл не найден")
+        raise HTTPException(status_code=400, detail=exc.message)
+    finally:
+        conn.close()
+
+
+@router.get("/access-history", response_model=list[AccessHistoryResponse])
+async def api_access_history(
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+    limit: int = 100,
+):
+    """Получить историю операций мандатного доступа."""
+    conn = _get_conn()
+    try:
+        # Получаем user_id из токена для фильтрации
+        from app.token_manager import verify_access_token
+        signing_key = _get_signing_key()
+        claims = verify_access_token(access_token, signing_key)
+        user_id = claims["sub"]
+
+        rows = conn.execute(
+            """
+            SELECT id, user_id, session_id, object_id, operation, result, reason,
+                   previous_level_id, new_level_id, created_at
+            FROM access_history
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+
+        return [
+            AccessHistoryResponse(
+                id=r["id"],
+                user_id=r["user_id"],
+                session_id=r["session_id"],
+                object_id=r["object_id"],
+                operation=r["operation"],
+                result=r["result"],
+                reason=r["reason"],
+                previous_level_id=r["previous_level_id"],
+                new_level_id=r["new_level_id"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+@router.get("/session-security-state/{session_id}", response_model=SessionSecurityStateResponse)
+async def api_session_security_state(
+    session_id: str,
+    access_token: str = Depends(_require_auth),
+    proof: str = Depends(_require_proof),
+):
+    """Получить состояние безопасности сессии (HWM)."""
+    conn = _get_conn()
+    ms = _get_mandatory_service(conn)
+    try:
+        state = ms.get_session_security_state(session_id)
+        if state is None:
+            raise HTTPException(status_code=404, detail="Сессия не найдена")
+        return SessionSecurityStateResponse(
+            session_id=session_id,
+            initial_level_id=state["initial_level_id"],
+            current_hwm_level_id=state["current_hwm_level_id"],
+            updated_at=state["updated_at"],
+        )
+    finally:
+        conn.close()
 
 
 @router.post("/web/auth/register")

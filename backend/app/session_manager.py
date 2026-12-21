@@ -690,6 +690,12 @@ def restore_session(
             conn, session_id, session["user_id"], rotated["token_id"], now=checked_at
         )
 
+        # Убедиться, что состояние мандатной безопасности сессии существует.
+        # HWM восстанавливается из session_security_state и не сбрасывается
+        # при ротации токенов или перезапуске приложения.
+        mas = MandatoryAccessService(conn)
+        mas.initialize_session_on_create(session_id, session["user_id"], checked_at)
+
         return {
             "session_id": rotated["session_id"],
             "user_id": rotated["user_id"],
