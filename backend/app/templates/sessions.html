@@ -21,17 +21,18 @@
         <div class="sessions-container">
             <div class="sessions-header">
                 <span class="sessions-title">Активные сессии</span>
-                <button class="btn-outline" onclick="location.href='/sessions'">Обновить</button>
+                <div style="display: flex; gap: 8px; align-items: center;">
+                    <button class="btn-outline" onclick="loadSessions()">Обновить</button>
+                    <form method="post" action="/api/web/auth/logout" style="display: inline;">
+                        <button type="submit" class="btn-outline" style="color: #dc2626; border-color: #dc2626;">Выйти</button>
+                    </form>
+                </div>
             </div>
 
             <div id="error-alert" class="alert alert-error" style="display: none;"></div>
             <div id="success-alert" class="alert alert-success" style="display: none;"></div>
 
-            <div class="form-group" style="margin-bottom: 20px; max-width: 400px;">
-                <label for="session-username">Ваш логин</label>
-                <input type="text" id="session-username" placeholder="Введите логин для просмотра сессий">
-            </div>
-            <button class="btn" onclick="loadSessions()">Загрузить сессии</button>
+            <div id="current-user" style="margin-bottom: 16px; padding: 12px; background: #f8fafc; border-radius: 6px; font-size: 0.9rem; color: #475569;"></div>
 
             <table class="sessions-table" id="sessions-table" style="display: none;">
                 <thead>
@@ -39,7 +40,7 @@
                         <th>Идентификатор сессии</th>
                         <th>Создана</th>
                         <th>Последняя активность</th>
-                        <th>Истекает</th>
+                        <th>Истекает (скользящий)</th>
                         <th>Абсолютно истекает</th>
                         <th>Состояние</th>
                         <th>Действия</th>
@@ -50,29 +51,68 @@
             </table>
 
             <div id="empty-state" class="empty-state" style="display: none;">
-                <p>Сессии не найдены. Введите логин и нажмите "Загрузить сессии".</p>
+                <p>Сессии не найдены.</p>
+            </div>
+
+            <div style="margin-top: 32px; padding-top: 20px; border-top: 1px solid #e2e8f0;">
+                <h3 style="margin-bottom: 16px; color: #1e293b;">Действия с сессией</h3>
+
+                <div class="form-group" style="display: inline-block; margin-right: 12px; min-width: 200px;">
+                    <label>Идентификатор сессии</label>
+                    <input type="text" id="restore-session-id" placeholder="session_id для восстановления">
+                </div>
+                <button class="btn" onclick="restoreSession()">Восстановить сессию</button>
+
+                <div style="margin-top: 16px;">
+                    <h4 style="margin-bottom: 12px; color: #475569;">Создать новую сессию</h4>
+                    <form method="post" action="/api/web/sessions" style="display: inline-block; margin-right: 12px;">
+                        <div class="form-group" style="display: inline-block; margin-right: 8px;">
+                            <label>Логин</label>
+                            <input type="text" name="username" required placeholder="Логин">
+                        </div>
+                        <div class="form-group" style="display: inline-block; margin-right: 8px;">
+                            <label>Пароль</label>
+                            <input type="password" name="password" required placeholder="Пароль">
+                        </div>
+                        <button type="submit" class="btn">Создать</button>
+                    </form>
+                </div>
             </div>
         </div>
 
         <div style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #e2e8f0; color: #64748b; font-size: 0.9rem;">
-            <p><strong>Доступные действия:</strong></p>
+            <p><strong>API endpoints:</strong></p>
             <ul style="margin-left: 20px; color: #64748b;">
-                <li><strong>Создать новую сессию:</strong> POST /api/sessions с логином и паролем</li>
-                <li><strong>Обновить токены:</strong> POST /api/sessions/{session_id}/refresh с логином и refresh_token</li>
-                <li><strong>Отозвать сессию:</strong> POST /api/sessions/{session_id}/revoke с причиной</li>
-                <li><strong>Отозвать все сессии:</strong> POST /api/sessions/revoke-all с логином</li>
-                <li><strong>Восстановить сессию:</strong> POST /api/sessions/restore с session_id</li>
+                <li>POST /api/auth/register — регистрация + сессия</li>
+                <li>POST /api/auth/login — вход + сессия</li>
+                <li>GET /api/sessions?username={username} — список сессий</li>
+                <li>POST /api/sessions — создать сессию</li>
+                <li>POST /api/sessions/{session_id}/refresh — ротация токенов</li>
+                <li>POST /api/sessions/{session_id}/revoke — отозвать сессию</li>
+                <li>POST /api/sessions/revoke-all — отозвать все сессии</li>
+                <li>POST /api/sessions/restore — восстановить сессию</li>
             </ul>
         </div>
     </div>
 
     <script>
+        const AUTO_REFRESH_INTERVAL_MS = 30000;
+
+        function getCookie(name) {
+            const value = `; ${document.cookie}`;
+            const parts = value.split(`; ${name}=`);
+            if (parts.length === 2) return parts.pop().split(';').shift();
+            return null;
+        }
+
         async function loadSessions() {
-            const username = document.getElementById('session-username').value.trim();
+            const username = getCookie('username');
             if (!username) {
-                showError('Введите логин');
+                document.getElementById('current-user').textContent = 'Не авторизован. Войдите в систему.';
                 return;
             }
+
+            document.getElementById('current-user').textContent = 'Пользователь: ' + escapeHtml(username);
 
             try {
                 const response = await fetch(`/api/sessions?username=${encodeURIComponent(username)}`);
@@ -83,9 +123,32 @@
                 }
                 const data = await response.json();
                 renderSessions(data.sessions || []);
-                showSuccess('Загружено сессий: ' + data.sessions.length);
+                showSuccess('Загружено сессий: ' + (data.sessions || []).length);
             } catch (err) {
-                showError('Не удалось conect к серверу: ' + err.message);
+                showError('Не удалось подключиться к серверу: ' + err.message);
+            }
+        }
+
+        async function autoRefresh() {
+            const sessionId = getCookie('session_id');
+            if (!sessionId) return;
+
+            try {
+                const response = await fetch(`/api/sessions/${sessionId}/refresh`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        username: getCookie('username') || '',
+                        refresh_token: ''
+                    })
+                });
+                if (response.ok) {
+                    const data = await response.json();
+                    showSuccess('Автообновление токенов выполнено.');
+                    loadSessions();
+                }
+            } catch (err) {
+                // Автообновление не критично — тихо忽略
             }
         }
 
@@ -104,32 +167,36 @@
             emptyState.style.display = 'none';
             tbody.innerHTML = '';
 
+            const currentSessionId = getCookie('session_id');
+
             sessions.forEach(function(s) {
                 const tr = document.createElement('tr');
                 var statusClass = s.state === 'active' ? 'status-active' :
                                    s.state === 'expired' ? 'status-expired' : 'status-revoked';
+                const isCurrent = s.session_id === currentSessionId;
 
-                tr.innerHTML = '<td><span class="session-id">' + escapeHtml(s.session_id) + '</span></td>' +
+                tr.innerHTML = '<td><span class="session-id">' + escapeHtml(s.session_id) + '</span>' + (isCurrent ? ' <span style="font-size:0.75rem;color:#2563eb;">(текущая)</span>' : '') + '</td>' +
                     '<td><span class="timestamp">' + formatTs(s.created_at) + '</span></td>' +
                     '<td><span class="timestamp">' + (s.last_activity_at ? formatTs(s.last_activity_at) : '—') + '</span></td>' +
                     '<td><span class="timestamp">' + formatTs(s.expires_at) + '</span></td>' +
                     '<td><span class="timestamp">' + (s.absolute_expires_at ? formatTs(s.absolute_expires_at) : '—') + '</span></td>' +
                     '<td><span class="status-badge status-' + s.state + '">' + s.state + '</span></td>' +
                     '<td>' +
-                    '<button class="btn-outline" onclick="refreshSession(\'' + escapeHtml(s.session_id) + '\', \'' + escapeHtml(username) + '\')" ' + (s.state !== 'active' ? 'disabled' : '') + '>Обновить токены</button>' +
+                    '<button class="btn-outline" onclick="refreshSession(\'' + escapeHtml(s.session_id) + '\')" ' + (s.state !== 'active' ? 'disabled' : '') + '>Обновить токены</button>' +
                     '<button class="btn-outline" onclick="revokeSession(\'' + escapeHtml(s.session_id) + '\')" ' + (s.state !== 'active' ? 'disabled' : '') + ' style="color: #dc2626; border-color: #dc2626;">Отозвать</button>' +
                     '</td>';
                 tbody.appendChild(tr);
             });
         }
-        async function refreshSession(sessionId, username) {
+
+        async function refreshSession(sessionId) {
             if (!confirm('Обновить токены для этой сессии?')) return;
 
             try {
                 const response = await fetch(`/api/sessions/${sessionId}/refresh`, {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({username: username, refresh_token: ''})
+                    body: JSON.stringify({username: getCookie('username') || '', refresh_token: ''})
                 });
                 if (!response.ok) {
                     const err = await response.json();
@@ -137,7 +204,7 @@
                     return;
                 }
                 const data = await response.json();
-                showSuccess('Токены обновлены. Новый истекает: ' + new Date(data.access_expires_at * 1000).toLocaleString('ru-RU'));
+                showSuccess('Токены обновлены.');
                 loadSessions();
             } catch (err) {
                 showError('Ошибка: ' + err.message);
@@ -165,26 +232,26 @@
             }
         }
 
-        async function revokeAllSessions() {
-            const username = document.getElementById('session-username').value.trim();
-            if (!username) {
-                showError('Введите логин');
+        async function restoreSession() {
+            const sessionId = document.getElementById('restore-session-id').value.trim();
+            if (!sessionId) {
+                showError('Введите идентификатор сессии');
                 return;
             }
-            if (!confirm('Отозвать ВСЕ сессии пользователя ' + username + '?')) return;
 
             try {
-                const response = await fetch('/api/sessions/revoke-all', {
+                const response = await fetch('/api/sessions/restore', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({username: username})
+                    body: JSON.stringify({session_id: sessionId})
                 });
                 if (!response.ok) {
                     const err = await response.json();
-                    showError(err.detail || 'Ошибка отзыва всех сессий');
+                    showError(err.detail || 'Ошибка восстановления');
                     return;
                 }
-                showSuccess('Все сессии отозваны');
+                const data = await response.json();
+                showSuccess('Сессия восстановлена');
                 loadSessions();
             } catch (err) {
                 showError('Ошибка: ' + err.message);
@@ -215,6 +282,11 @@
             el.style.display = 'block';
             setTimeout(function() { el.style.display = 'none'; }, 5000);
         }
+
+        // Инициализация
+        loadSessions();
+        setInterval(autoRefresh, AUTO_REFRESH_INTERVAL_MS);
+        setInterval(loadSessions, AUTO_REFRESH_INTERVAL_MS);
     </script>
 </body>
 </html>

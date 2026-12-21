@@ -10,11 +10,13 @@ import sys
 
 import pytest
 
-# Делаем модули проекта (auth_system, translations) доступными для импорта,
+# Делаем модули проекта (backend/app) доступными для импорта,
 # даже если тесты запускаются из другой директории.
 _PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _PROJECT_DIR not in sys.path:
-    sys.path.insert(0, _PROJECT_DIR)
+_BACKEND_APP_DIR = os.path.join(_PROJECT_DIR, "backend", "app")
+for _d in (_PROJECT_DIR, _BACKEND_APP_DIR):
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
 
 import auth_system
 

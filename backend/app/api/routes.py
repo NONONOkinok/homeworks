@@ -7,6 +7,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request, Form
 from fastapi.responses import RedirectResponse
+from fastapi.templating import Jinja2Templates
 
 from app.database import get_db_connection, init_db
 from app.secret_store import KeyringSecretStore, SecretStoreError, load_or_create_signing_key
@@ -36,6 +37,8 @@ from app.models import (
 
 router = APIRouter()
 
+templates = Jinja2Templates(directory="app/templates")
+
 # Кэш секрета подписи (загружается один раз при старте)
 _signing_key: bytes | None = None
 
@@ -54,6 +57,26 @@ def _get_store() -> KeyringSecretStore:
 
 def _get_conn() -> sqlite3.Connection:
     return get_db_connection()
+
+
+def _handle_session_error(exc: SessionError) -> HTTPException:
+    detail_map = {
+        "no_user": "Пользователь не найден",
+        "disabled": "Пользователь отключён",
+        "no_session": "Сессия не найдена или отозвана",
+        "revoked": "Сессия отозвана",
+        "expired": "Сессия истекла",
+        "proof_missing": "Proof Key отсутствует",
+        "proof_storage": "Ошибка хранилища Proof Key",
+        "storage": "Ошибка хранилища",
+        "lease_held_by_another": "Сессия используется другим экземпляром",
+        "no_token": "Refresh Token не найден",
+        "token_expired": "Refresh Token истек",
+        "keyring_unavailable": "Keyring недоступен",
+        "token_missing_from_store": "Refresh Token отсутствует в хранилище",
+        "proof_key_missing": "Закрытый ключ Proof Key отсутствует",
+    }
+    return HTTPException(status_code=400, detail=detail_map.get(exc.code, str(exc)))
 
 
 @router.on_event("startup")
@@ -128,7 +151,6 @@ def api_login(req: LoginRequest):
     except SecretStoreError:
         raise HTTPException(status_code=500, detail="Хранилище секретов недоступно")
     finally:
-        conn.close()
         conn.close()
 
 
@@ -294,6 +316,150 @@ def api_restore_session(req: RestoreRequest):
         conn.close()
 
 
+@router.post("/web/auth/logout")
+async def web_logout(request: Request):
+    """Выход из сессии — отзывает текущую сессию и чистит куки."""
+    form = await request.form()
+    session_id = form.get("session_id", "")
+    username = form.get("username", "")
+
+    conn = _get_conn()
+    store = _get_store()
+
+    try:
+        if session_id:
+            revoke_session(conn, store, session_id, "user_logout")
+    except SessionError:
+        pass
+    except SecretStoreError:
+        pass
+    finally:
+        conn.close()
+
+    response = RedirectResponse(url="/", status_code=303)
+    response.delete_cookie(key="session_id")
+    response.delete_cookie(key="username")
+    return response
+
+
+@router.post("/web/sessions/{session_id}/refresh")
+async def web_refresh_session(request: Request, session_id: str):
+    """Веб-форма ротации токенов сессии."""
+    form = await request.form()
+    username = form.get("username", "")
+    refresh_token = form.get("refresh_token", "")
+
+    conn = _get_conn()
+    store = _get_store()
+    signing_key = _get_signing_key()
+
+    try:
+        private_key = load_private_key(store, session_id)
+        proof = create_proof(private_key, session_id, "refresh_rotation")
+
+        result = rotate_refresh_token(
+            conn, store, signing_key, refresh_token, proof
+        )
+
+        response = RedirectResponse(url="/sessions", status_code=303)
+        response.set_cookie(key="session_id", value=result["session_id"])
+        response.set_cookie(key="username", value=username)
+        return response
+    except (SessionError, RefreshTokenError, ProofError) as exc:
+        return templates.TemplateResponse("sessions.html", {
+            "request": request,
+            "error": str(exc),
+            "username": username,
+        })
+    except SecretStoreError:
+        return templates.TemplateResponse("sessions.html", {
+            "request": request,
+            "error": "Хранилище секретов недоступно",
+            "username": username,
+        })
+    finally:
+        conn.close()
+
+
+@router.post("/web/sessions/{session_id}/revoke")
+async def web_revoke_session(request: Request, session_id: str):
+    """Веб-форма отзыва сессии."""
+    form = await request.form()
+    username = form.get("username", "")
+
+    conn = _get_conn()
+    store = _get_store()
+
+    try:
+        revoke_session(conn, store, session_id, "user_revoke")
+    except SessionError:
+        pass
+    except SecretStoreError:
+        pass
+    finally:
+        conn.close()
+
+    response = RedirectResponse(url="/sessions", status_code=303)
+    response.delete_cookie(key="session_id")
+    response.delete_cookie(key="username")
+    return response
+
+
+@router.post("/web/sessions/revoke-all")
+async def web_revoke_all_sessions(request: Request):
+    """Веб-форма отзыва всех сессий пользователя."""
+    form = await request.form()
+    username = form.get("username", "")
+
+    conn = _get_conn()
+    store = _get_store()
+
+    try:
+        revoke_all_sessions(conn, store, username)
+    except SessionError:
+        pass
+    except SecretStoreError:
+        pass
+    finally:
+        conn.close()
+
+    response = RedirectResponse(url="/", status_code=303)
+    response.delete_cookie(key="session_id")
+    response.delete_cookie(key="username")
+    return response
+
+
+@router.post("/web/sessions/restore")
+async def web_restore_session(request: Request):
+    """Веб-форма восстановления сессии после перезапуска."""
+    form = await request.form()
+    session_id = form.get("session_id", "")
+
+    conn = _get_conn()
+    store = _get_store()
+    signing_key = _get_signing_key()
+
+    try:
+        result = restore_session(conn, store, signing_key, session_id)
+
+        response = RedirectResponse(url="/sessions", status_code=303)
+        response.set_cookie(key="session_id", value=result["session_id"])
+        response.set_cookie(key="username", value=result.get("user_id", ""))
+        return response
+    except SessionError as exc:
+        return templates.TemplateResponse("sessions.html", {
+            "request": request,
+            "error": str(exc),
+        })
+    except SecretStoreError:
+        return templates.TemplateResponse("sessions.html", {
+            "request": request,
+            "error": "Хранилище секретов недоступно",
+        })
+    finally:
+        conn.close()
+
+
 @router.post("/web/auth/login")
 async def web_login(request: Request):
     """Web form login — принимает форму и редиректит на страницу сессий."""
@@ -320,8 +486,9 @@ async def web_login(request: Request):
         conn.close()
 
     response = RedirectResponse(url="/sessions", status_code=303)
-    response.set_cookie(key="session_id", value=result["session_id"])
+    response.set_cookie(key="session_id", value=result["session_id"], httponly=True)
     response.set_cookie(key="username", value=username)
+    response.set_cookie(key="refresh_token", value=result["refresh_token"], httponly=True)
     return response
 
 
@@ -352,6 +519,7 @@ async def web_register(request: Request):
         conn.close()
 
     response = RedirectResponse(url="/sessions", status_code=303)
-    response.set_cookie(key="session_id", value=result["session_id"])
+    response.set_cookie(key="session_id", value=result["session_id"], httponly=True)
     response.set_cookie(key="username", value=username)
+    response.set_cookie(key="refresh_token", value=result["refresh_token"], httponly=True)
     return response
