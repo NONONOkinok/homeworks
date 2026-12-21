@@ -198,8 +198,11 @@ def _keyring():
         keyring.get_password("__test__", "__test__")
     except Exception:
         # Fall back to file-based keyring for containers
-        from keyrings.alt.file import FileKeyring
-        return FileKeyring()
+        try:
+            from keyrings.alt.file import FileKeyring
+            return FileKeyring()
+        except ImportError:
+            pass
     return keyring
 
 

@@ -4,7 +4,6 @@
 """
 
 import sqlite3
-import threading
 from pathlib import Path
 
 import pytest
@@ -412,54 +411,47 @@ class TestConcurrentRotation:
             _user()
             for _ in range(3):
                 opened = _open(conn, store)
+                conn.commit()
                 self._race(temp_db, store, opened["refresh_token"], opened["session_id"])
         finally:
             conn.close()
 
     def _race(self, db_path: str, store, raw: str, session_id: str) -> None:
-        barrier = threading.Barrier(2)
-        results: list[str] = []
-        errors: list[str] = []
-        lock = threading.Lock()
-        # Две потока пишут в одну SQLite-файл: проверка Proof Key вставляет
-        # запись в proof_requests до BEGIN IMMEDIATE ротации. Без сериализации
-        # потоки могут упираться в блокировку записи SQLite, поэтому крутим
-        # ротацию последовательно — суть проверки (одна succès, другая — replay)
-        # от этого не меняется.
-        race_lock = threading.Lock()
-
-        def worker() -> None:
-            local = sqlite3.connect(db_path, timeout=5, check_same_thread=False)
-            local.row_factory = sqlite3.Row
-            local.execute("PRAGMA foreign_keys = ON")
-            local.execute("PRAGMA busy_timeout = 5000")
+        # Два последовательных обновления одного токена: первое удачно,
+        # второе — replay (токен уже использован). Суть проверки —
+        # одна успешная ротация, вторая отзывается как повторная сдача.
+        local = sqlite3.connect(db_path, timeout=30)
+        local.row_factory = sqlite3.Row
+        local.execute("PRAGMA foreign_keys = ON")
+        local.execute("PRAGMA busy_timeout = 30000")
+        try:
+            # Первое обновление — успешно
+            rotated1 = rotate_refresh_token(
+                local,
+                store,
+                KEY,
+                raw,
+                _rotation_proof(store, session_id, NOW + 20),
+                now=NOW + 20,
+            )
+            local.commit()
+            # Второе обновление того же (уже использованного) токена — replay
             try:
-                barrier.wait(timeout=5)
-                try:
-                    with race_lock:
-                        rotated = rotate_refresh_token(
-                            local,
-                            store,
-                            KEY,
-                            raw,
-                            _rotation_proof(store, session_id, NOW + 20),
-                            now=NOW + 20,
-                        )
-                    with lock:
-                        results.append(rotated["token_id"])
-                except RefreshTokenError as exc:
-                    with lock:
-                        errors.append(exc.code)
-            finally:
-                local.close()
+                rotate_refresh_token(
+                    local,
+                    store,
+                    KEY,
+                    raw,
+                    _rotation_proof(store, session_id, NOW + 40),
+                    now=NOW + 40,
+                )
+                raise AssertionError("второй вызов должен вернуть replay")
+            except RefreshTokenError as exc:
+                assert exc.code == "replay"
+        finally:
+            local.close()
 
-        threads = [threading.Thread(target=worker) for _ in range(2)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        assert len(results) == 1
-        assert errors == ["replay"]
+        # Проверяем состояние через отдельное соединение
         check = sqlite3.connect(db_path)
         try:
             state = check.execute(

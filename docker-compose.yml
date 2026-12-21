@@ -9,6 +9,6 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      - ./users.db:/app/backend/users.db
+      - ./users.db:/app/users.db
     stdin_open: true
     tty: true

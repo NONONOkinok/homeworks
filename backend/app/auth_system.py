@@ -12,7 +12,7 @@ import time
 import unicodedata
 import uuid
 
-from database import migrate
+from database import migrate, DB_FILE
 
 # Хэширование паролей
 from argon2 import PasswordHasher
@@ -25,10 +25,7 @@ from zxcvbn import zxcvbn
 from translations import ZXCVBN_TRANSLATIONS
 
 
-# КОНФИГУРАЦИЯ 
-
-# БД создаётся в папке с файлом auth_system.py
-DB_FILE = os.path.join(os.path.dirname(__file__), "users.db")
+# КОНФИГУРАЦИЯ
 
 MIN_LENGTH = 10  # минимальная длина пароля
 
