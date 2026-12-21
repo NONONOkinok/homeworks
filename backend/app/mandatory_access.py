@@ -389,7 +389,8 @@ class MandatoryAccessService:
 
         elif operation in (OPERATION_WRITE, OPERATION_UPDATE):
             # No Write Down: уровень объекта не должен быть ниже текущего HWM сессии.
-            if not is_level_at_least(session_hwm_level_id, object_level_id):
+            # Пользователь может писать только в объекты на уровне >= своего HWM.
+            if not is_level_at_least(object_level_id, session_hwm_level_id):
                 reason = (
                     f"Запись запрещена: уровень объекта ниже текущего HWM сессии "
                     f"(объект={object_level_id}, HWM={session_hwm_level_id})"
@@ -401,8 +402,8 @@ class MandatoryAccessService:
 
         elif operation == OPERATION_DELETE:
             # Удаление требует отдельных полномочий — не авто-разрешено по чтению/записи.
-            # Здесь базовая проверка: объект должен существовать и быть на уровне <= HWM.
-            if not is_level_at_least(session_hwm_level_id, object_level_id):
+            # Базовая проверка: уровень объекта не ниже HWM (нельзя удалять ниже своего уровня).
+            if not is_level_at_least(object_level_id, session_hwm_level_id):
                 reason = (
                     f"Удаление запрещено: уровень объекта ниже текущего HWM сессии "
                     f"(объект={object_level_id}, HWM={session_hwm_level_id})"
