@@ -39,6 +39,7 @@ from proof_manager import (
     load_private_key,
     verify_and_consume_proof,
 )
+from mandatory_access import MandatoryAccessService
 
 # Идентификатор текущего экземпляра приложения (runtime).
 # Генерируется один раз при запуске процесса.
@@ -138,6 +139,11 @@ def open_session(
             pass
 
         raise SessionError("storage") from None
+
+    # Инициализируем состояние мандатной безопасности сессии (HWM).
+    # HWM устанавливается на уровень постоянного допуска пользователя.
+    mas = MandatoryAccessService(conn)
+    mas.initialize_session_on_create(session_id, username, opened_at)
 
     access_token = issue_access_token(
         user["user_id"],

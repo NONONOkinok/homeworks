@@ -23,6 +23,7 @@ _USERS_IDENTITY = 2
 _SESSION_TABLES = 3
 _PROOF_KEY_TABLES = 4
 _SESSION_STATE_EXTENSIONS = 5
+_MANDATORY_ACCESS = 6
 
 
 def migrate(conn) -> None:
@@ -49,6 +50,10 @@ def migrate(conn) -> None:
     if _SESSION_STATE_EXTENSIONS not in applied:
         _migrate_session_state_extensions(conn)
         _mark(conn, _SESSION_STATE_EXTENSIONS)
+
+    if _MANDATORY_ACCESS not in applied:
+        _migrate_mandatory_access(conn)
+        _mark(conn, _MANDATORY_ACCESS)
 
 
 def _ensure_migration_table(conn) -> None:
@@ -339,6 +344,125 @@ def _migrate_session_state_extensions(conn) -> None:
         WHERE absolute_expires_at IS NULL
         """,
         (now + 30 * 24 * 60 * 60,),
+    )
+
+
+def _migrate_mandatory_access(conn) -> None:
+    """
+    Таблицы мандатного управления'accès (Bell-LaPadula + HWM).
+
+    - security_levels: справочник уровней конфиденциальности.
+    - user_clearances: постоянные допуски пользователей.
+    - protected_objects: метаданные защищаемых объектов (файлов).
+    - session_security_state: HWM и начальный уровень каждой сессии.
+    - access_history: журнал операций мандатного доступа.
+    """
+    # Справочник уровней безопасности.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS security_levels (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            level INTEGER NOT NULL UNIQUE,
+            description TEXT
+        )
+        """
+    )
+
+    # Заполняем справочник уровнями по умолчанию (если ещё пуст).
+    existing = conn.execute("SELECT COUNT(*) FROM security_levels").fetchone()[0]
+    if existing == 0:
+        conn.execute(
+            """
+            INSERT INTO security_levels (id, name, level, description) VALUES
+                (1, 'public', 1, 'Публичный уровень доступа'),
+                (2, 'internal', 2, 'Внутренний уровень доступа'),
+                (3, 'confidential', 3, 'Конфиденциальный уровень доступа'),
+                (4, 'top_secret', 4, 'Совершенно секретный уровень доступа')
+            """
+        )
+
+    # Постоянные допуски пользователей.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_clearances (
+            id INTEGER PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(user_id),
+            security_level_id INTEGER NOT NULL REFERENCES security_levels(id),
+            assigned_at INTEGER NOT NULL,
+            assigned_by TEXT
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_user_clearances_user ON user_clearances(user_id)"
+    )
+
+    # Защищаемые объекты (файловое хранилище).
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS protected_objects (
+            id TEXT PRIMARY KEY,
+            owner_id TEXT NOT NULL REFERENCES users(user_id),
+            filename TEXT NOT NULL,
+            storage_path TEXT NOT NULL,
+            mime_type TEXT,
+            size INTEGER,
+            security_level_id INTEGER NOT NULL REFERENCES security_levels(id),
+            checksum TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER,
+            deleted_at INTEGER
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_protected_objects_owner ON protected_objects(owner_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_protected_objects_level ON protected_objects(security_level_id)"
+    )
+
+    # Состояние безопасности сессий (HWM).
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_security_state (
+            session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+            initial_level_id INTEGER NOT NULL REFERENCES security_levels(id),
+            current_hwm_level_id INTEGER NOT NULL REFERENCES security_levels(id),
+            updated_at INTEGER NOT NULL
+        )
+        """
+    )
+
+    # Журнал операций мандатного доступа.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS access_history (
+            id INTEGER PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(user_id),
+            session_id TEXT REFERENCES sessions(id),
+            object_id TEXT REFERENCES protected_objects(id),
+            operation TEXT NOT NULL,
+            result TEXT NOT NULL,
+            reason TEXT,
+            previous_level_id INTEGER REFERENCES security_levels(id),
+            new_level_id INTEGER REFERENCES security_levels(id),
+            created_at INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_access_history_user ON access_history(user_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_access_history_session ON access_history(session_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_access_history_object ON access_history(object_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_access_history_created ON access_history(created_at)"
     )
 
 
